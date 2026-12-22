@@ -6,6 +6,8 @@
     <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The test host runs several TCP peers alongside intentionally blocking callbacks. -->
+    <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.MinThreads" Value="16" />
     <Compile Include="DatabaseTests.fs" />
     <Compile Include="PersistenceTests.fs" />
     <Compile Include="GroupCommitTests.fs" />

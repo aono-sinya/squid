@@ -4,6 +4,11 @@ open System
 open Squid
 open Squid.Tests.PersistenceTests
 
+// Fixtures share process-wide meters and run real Raft elections. Keep each
+// scenario isolated while preserving the concurrency inside the scenario.
+[<assembly: Xunit.CollectionBehavior(DisableTestParallelization = true)>]
+do ()
+
 // Run in a separate process so Exit bypasses disposal and all remaining writer steps.
 [<EntryPoint>]
 let main args =

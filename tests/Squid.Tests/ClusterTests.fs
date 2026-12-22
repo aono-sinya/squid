@@ -281,14 +281,14 @@ let ``full queue and expired waits never invoke the command handler`` () = task 
     do! group.StartAll()
     let! first = group.Leader()
     let leader = group.Node first
-    use entered = new ManualResetEventSlim()
+    let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     use resume = new ManualResetEventSlim()
     let running = Task.Run<Result<unit, ClusterError>>(fun () ->
         leader.ReadAsync(fun _ ->
-            entered.Set()
-            resume.Wait(TimeSpan.FromSeconds 10.) |> ignore))
+            entered.SetResult()
+            if not (resume.Wait(TimeSpan.FromSeconds 10.)) then failwith "Queue test stalled"))
     try
-        Assert.True(entered.Wait(TimeSpan.FromSeconds 5.))
+        do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
         let pending = leader.ExecuteAsync(Guid.NewGuid(), 1)
         equal 1 leader.LocalStatus.PendingRequests
         let! overflow = leader.ExecuteAsync(Guid.NewGuid(), 1)
