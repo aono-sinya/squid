@@ -1,66 +1,211 @@
 # Squid
 
-F# / .NET 10 で使う組み込み型DBです。型付きテーブルと、複数テーブルにまたがるトランザクションを提供します。全行をメモリに置き、テーブルごとに再起動後も残す `Durable` と、起動時に空になる `Memory` を選べます。
+Squid は F# / .NET 10 のアプリケーションに組み込んで使うデータベースです。Erlang/OTP の Mnesia を参考に、F# のレコードを型付きテーブルに保存し、複数のテーブルを1つのトランザクションで更新できます。単体で使う場合、アプリケーションを起動するとそのプロセス内でDBが動きます。
 
-複数ノードを使う場合は、[Squid.Cluster](src/Squid.Cluster/Squid.Cluster.fsproj) で3台または5台でRaftクラスタを起動できます。稼働中の[ノード交換と構成変更](docs/membership.md)にも対応します。[クラスタの起動手順](docs/cluster.md)では、HTTPで在庫を予約し、リーダー交代後に同じ要求を再送します。
+たとえば在庫予約なら、在庫の減算と注文の登録をまとめて確定できます。途中で在庫不足が判明したら両方を取り消します。[最初のサンプル](#最初のサンプル)では、同じ予約を2回送ったときの在庫も確認できます。
 
-[Mnesiaとの機能比較とPhase 5〜15の実装状況](docs/roadmap.md) · [Phase 14〜21の開発計画と完了条件](docs/roadmap-14.md)
+**利用する構成を選ぶ**
 
-## 動かし方
+| やりたいこと | 使うもの | 再起動時の動作 |
+| --- | --- | --- |
+| テスト用データや再生成できるキャッシュを扱う | `Memory` と `Db.openMemory` | 空の状態から開始 |
+| 注文や在庫をローカルに残す | `Durable` と `Db.openAsync` | スナップショットと更新ログ（WAL）から復旧 |
+| 1台が停止しても他のノードで処理を続ける | `Squid.Cluster` と Raft、初期構成は3台または5台 | 各ノードが復旧し、過半数を確保してリーダーが受付を再開 |
 
-.NET 10 SDK を使い、プロジェクトのルートで実行します。
+どの構成でも全行と索引をメモリに保持します。クラスタでは各ノードに全データのコピーが必要です。容量を見積もる際は、要求履歴やカーソルが保持する旧版も考慮してください。
+
+**目次**
+
+- [最初のサンプル](#最初のサンプル) · [自分のF#プロジェクトに組み込む](#自分のプロジェクトに組み込む)
+- [基本操作とエラー処理](#基本操作とエラー処理) · [サンプル一覧](#サンプル一覧) · [複数行テーブル](#複数行テーブルとセーブポイント) · [索引と検索](#二次索引と全件走査) · [変更通知](#変更通知と外部連携)
+- [永続DBの運用](#永続dbの運用) · [バックアップと復元](#オンラインバックアップ) · [スキーマ移行](#スキーマ移行)
+- [Raftクラスタ](#raftクラスタでの複製) · [トラブルシューティング](#トラブルシューティング) · [テストと障害試験](#テストと障害試験) · [性能計測](#性能計測)
+- [設計](docs/design.md) · [Mnesiaとの機能比較](docs/roadmap.md) · [開発計画](docs/roadmap-14.md)
+
+## 最初のサンプル
+
+Git と .NET 10 SDK を用意します。`dotnet --list-sdks` の出力に `10.0.xxx` があることを確認してください。対応するSDKの選択規則は [global.json](global.json) にあります。初回の復元時には NuGet パッケージの取得が必要です。
 
 ```powershell
-dotnet test squid.slnx -m:1
+git clone https://github.com/aono-sinya/squid.git
+cd squid
+dotnet --version
+dotnet restore squid.slnx
+dotnet build squid.slnx -c Debug --no-restore -m:1
 dotnet fsi samples/Reservation.fsx
-dotnet fsi samples/Durable.fsx
-dotnet fsi samples/Indexes.fsx
-dotnet fsi samples/Queries.fsx
-dotnet fsi samples/Changes.fsx
-dotnet fsi samples/Bag.fsx
 ```
 
-クラスタ障害試験は `dotnet run --project tools/Squid.Drill -c Release -- --local` で実行できます。試験専用の一時DBと証明書を使い、リーダー停止、分断、証明書更新、交換中の過半数喪失、全台再起動を検証します。[CI・障害試験の手順と測定結果](docs/drill.md)に、記録の検査と別ホストでの実行方法をまとめています。
+すでにクローン済みなら、リポジトリのルートで `dotnet --version` から実行します。以下も特に指定がなければこのディレクトリから実行します。`.fsx` はビルド済みの **Debug** DLLを参照するため、Releaseだけを作成した場合も先に上記のビルドを実行してください。
 
-[予約のサンプル](samples/Reservation.fsx) は、在庫1個から予約を登録します。同じ予約IDでの再送は最初の結果を返し、別IDでの予約は `Error (Aborted OutOfStock)` になります。最後の在庫は0個です。
+[Reservation.fsx](samples/Reservation.fsx) は在庫1個の `apple` を予約します。出力のGUIDは実行ごとに変わります。
 
-[永続化サンプル](samples/Durable.fsx) は `.squid-sample` に実行回数を保存します。更新後にDBを閉じ、開き直してログから値を復元し、チェックポイントを作成します。同じディレクトリで再実行すると、前回の値に1が加算されます。
+| 出力 | 確認する内容 |
+| --- | --- |
+| `First` | 1回目の予約が `Ok` になる |
+| `Replay` | 同じIDで再送すると最初と同じ予約が返る |
+| `Second` | 別IDで予約すると `Error (Aborted OutOfStock)` になる |
+| `Stock` | `Available = 0`。同じ注文で2回引き落とされていない |
 
-## 基本操作
+続いて、[Durable.fsx](samples/Durable.fsx) を同じ場所で2回実行します。
 
-アプリケーションから [Squid.fsproj](src/Squid/Squid.fsproj) を参照し、テーブルの主キーを取り出す関数と、キー・行のコーデックを指定します。
+```powershell
+dotnet fsi samples/Durable.fsx
+dotnet fsi samples/Durable.fsx
+```
+
+新規の保存先なら、1回目は `Committed: 1`、2回目は `Committed: 2` になります。各回で一度DBを閉じ、開き直した値を `Recovered from WAL` に表示してからチェックポイントを作ります。既定の保存先は `.squid-sample` です。別の場所で試すには `dotnet fsi samples/Durable.fsx ./counter-demo` のように未使用のディレクトリを指定します。
+
+## 自分のプロジェクトに組み込む
+
+### 1. プロジェクトを参照する
+
+以下は `squid` と同じ親ディレクトリに `InventoryApp` を作る例です。既存の .NET 10 のF#プロジェクトを使う場合は、2行目の `../InventoryApp/InventoryApp.fsproj` を既存の `.fsproj` のパスに置き換え、参照の追加だけを実行します。
+
+```powershell
+dotnet new console -lang F# -f net10.0 -o ../InventoryApp --no-restore
+dotnet add ../InventoryApp/InventoryApp.fsproj reference src/Squid/Squid.fsproj
+```
+
+### 2. 在庫と注文を保存する
+
+`../InventoryApp/Program.fs` の内容を次のコードで置き換えます。`stocks` の主キーは商品コード、`orders` の主キーは注文番号です。注文番号を記録することで、再送時は注文内容を照合してから在庫を減らすかどうかを判断できます。
 
 ```fsharp
+open System.IO
 open Squid
 
 type Stock = { Sku: string; Available: int }
+type Order = { Id: int; Sku: string; Quantity: int }
+type Rejection = InvalidQuantity | UnknownSku | OutOfStock | IdConflict
 
 let schema = Schema()
 let stocks =
-    schema.DefineSet("stocks", Memory, 1, (fun s -> s.Sku), Codec.string, Codec.json<Stock>)
+    schema.DefineSet("stocks", Durable, 1, (fun (s: Stock) -> s.Sku),
+                     Codec.string, Codec.json<Stock>)
+let orders =
+    schema.DefineSet("orders", Durable, 1, (fun (o: Order) -> o.Id),
+                     Codec.orderedInt32, Codec.json<Order>)
+let bySku = schema.DefineIndex(orders, "sku", (fun o -> o.Sku), Codec.string)
 
-let example (db: IDatabase) = task {
-    let! result = db.Transact(fun tx ->
-        tx.Put(stocks, { Sku = "apple"; Available = 1 })
+let reserve (db: IDatabase) (order: Order) =
+    db.Transact(fun tx ->
+        match tx.TryGet(orders, order.Id) with
+        | Some prior when prior = order -> Ok "replay"
+        | Some _ -> Error IdConflict
+        | None when order.Quantity <= 0 -> Error InvalidQuantity
+        | None ->
+            match tx.TryGet(stocks, order.Sku) with
+            | None -> Error UnknownSku
+            | Some s when s.Available < order.Quantity -> Error OutOfStock
+            | Some s ->
+                tx.Put(stocks, { s with Available = s.Available - order.Quantity })
+                tx.Put(orders, order)
+                Ok "created")
+
+let run directory = task {
+    use! db = Db.openAsync schema directory
+    let! seed = db.Transact(fun tx ->
+        if tx.TryGet(stocks, "apple").IsNone then
+            tx.Put(stocks, { Sku = "apple"; Available = 3 })
         Ok () : Result<unit, unit>)
-    match result with
-    | Ok () -> printfn "%A" (db.Read(fun v -> v.TryGet(stocks, "apple")))
-    | Error error -> printfn "%A" error
+    match seed with
+    | Error e -> failwithf "seed failed: %A" e
+    | Ok () -> ()
+
+    let order = { Id = 100; Sku = "apple"; Quantity = 2 }
+    for request in [order; order; { order with Id = 101 }] do
+        let! result = reserve db request
+        match result with
+        | Ok status -> printfn "%d %s" request.Id status
+        | Error (Aborted reason) -> printfn "%d rejected %A" request.Id reason
+        | Error (Failed e) -> failwithf "database error: %A" e
+        | Error CommitUnknown -> failwithf "reopen and check order %d" request.Id
+
+    let summary = db.Read(fun view ->
+        let row = view.TryGet(stocks, "apple")
+        let count = view.Find(bySku, "apple").Length
+        row, count)
+    match summary with
+    | Ok (Some s, count) -> printfn "stock=%d orders=%d" s.Available count
+    | Ok (None, _) -> failwith "missing apple"
+    | Error e -> failwithf "read failed: %A" e
 }
 
-let db = Db.openMemory schema
-try
-    (example db).GetAwaiter().GetResult()
-finally
-    db.DisposeAsync().AsTask().GetAwaiter().GetResult()
+[<EntryPoint>]
+let main args =
+    match args with
+    | [| directory |] ->
+        run (Path.GetFullPath directory) |> fun work -> work.GetAwaiter().GetResult()
+        0
+    | _ ->
+        eprintfn "Pass a directory for the database."
+        1
 ```
 
-- `Db.openMemory` はスキーマを凍結し、空のDBを開きます。同じスキーマから開いた複数のDBはデータを共有しません。`Durable` を含む場合は `Db.openAsync` で保存先を指定します。
-- `Read` 内のすべての検索は同一時点の確定済みデータを参照します。`TryGet` は該当行がないときに `None` を返します。
-- `Transact` 内では `Put` で追加・置換、`Delete` で削除します。自分の更新は即座に再読できます。`Ok` で一括確定し、`Error e` は全件破棄して `Error (Aborted e)` を返します。DB操作の失敗や例外は `Error (Failed ...)` になります。
-- コールバックは短い同期処理に限定してください。入れ子のDB呼び出し、別スレッドからの操作、終了後のビュー利用は拒否されます。コーデックは複数の読み手が同時に使うため、スレッドセーフなものを指定してください。キーの同一性は符号化後のバイト列で決まります。
-- 更新は1件ずつ実行します。待ち行列の上限は既定で1,024件です。`Db.openMemoryWithCapacity 128 schema` のように変更できます。満杯のときはコールバックを実行せず `Error (Failed Busy)` を返します。
-- `DisposeAsync` は新規受付を止め、受理済みの読み取りと更新を待ちます。上の例ではスクリプトの終了前に完了を待ちます。.NET 10 のF#プロジェクトでは `task` 内で `use db = Db.openMemory schema` と書けます。
+### 3. 実行して再起動する
+
+```powershell
+dotnet run --project ../InventoryApp -- ../InventoryApp/data
+dotnet run --project ../InventoryApp -- ../InventoryApp/data
+```
+
+初回は次の結果になります。
+
+```text
+100 created
+100 replay
+101 rejected OutOfStock
+stock=1 orders=1
+```
+
+2回目は最初の行も `100 replay` となり、最終行は同じです。初期在庫は未登録時だけ書き込むため、再起動しても3個に戻りません。`{ order with Id = 101 }` を `{ order with Id = 101; Quantity = 1 }` に変えて再実行すると、残りの1個が予約されて `stock=0 orders=2` になります。
+
+この例では**成功した注文だけ**を記録します。在庫不足で拒否された注文は入荷後に再評価できます。成功した注文と同じIDで数量や商品を変えると `IdConflict` になります。単体版ではこの再送規則をアプリケーション側で定義しています。
+
+## 基本操作とエラー処理
+
+`DefineSet("stocks", Durable, 1, keyOf, Codec.string, Codec.json<Stock>)` の引数は順に、テーブル名、保存方式、スキーマの版、行から主キーを取り出す関数、キーのコーデック、行のコーデックです。コーデックは値とバイト列の相互変換を担当します。テーブルと索引はすべてDBを開く前に定義します。
+
+| 操作 | 上の例での書き方 | 動作 |
+| --- | --- | --- |
+| 主キーで1行取得 | `view.TryGet(stocks, "apple")` | 登録済みなら `Some row`、未登録なら `None` |
+| 追加・置換 | `tx.Put(stocks, row)` | 同じ主キーがあれば行全体を置換 |
+| 削除 | `tx.Delete(stocks, "apple")` | 指定したキーの行を削除。他の表の行は自動で消えない |
+| 二次索引で取得 | `view.Find(bySku, "apple")` | 商品コードが一致する注文を配列で取得 |
+| 集計 | `view.Fold(orders, 0, fun n o -> n + o.Quantity)` | 全注文の数量を合計 |
+
+`db.Read` 内の検索は同じ時点の確定データを参照します。`Ok None` は検索に成功して該当行がなかったことを表します。更新には `db.Transact` を使います。コールバック内では自分の変更がすぐに見え、戻り値に応じて全体の結果が決まります。
+
+| `Transact` の結果 | 意味と呼び出し側の対応 |
+| --- | --- |
+| `Ok value` | コールバックが `Ok value` を返し、すべての更新が確定した |
+| `Error (Aborted reason)` | コールバックが `Error reason` を返した。変更は破棄されるので業務エラーを利用者に伝える |
+| `Error (Failed Busy)` | 更新キューが満杯でコールバックは未実行。並列数を下げるか、間隔を空けて再試行する |
+| `Error (Failed e)` | 制約違反、コーデックの失敗、コールバックの例外など。原因を確認する |
+| `Error CommitUnknown` | 永続更新が確定したか不明。DBを閉じて復旧後、同じ注文番号で照合する |
+
+### 接続の寿命と並行処理
+
+- 起動時に一度開いたDBをアプリケーション全体で共有します。`use! db = Db.openAsync schema directory` は `task` の終了時に非同期の破棄を待ちます。明示的に閉じる場合は `do! db.DisposeAsync()` で受理済みの処理が終わるまで待ちます。
+- メモリだけで試すには例の両テーブルを `Memory` に変更し、`use! db = ...` を `use db = Db.openMemory schema` に変えます。同じスキーマから開いたDB同士はデータを共有しません。
+- 更新は順番に実行されます。更新キューの上限は既定1,024件で、メモリ版では `Db.openMemoryWithCapacity 128 schema` などと指定できます。
+- コールバックは短い同期処理とし、別のDB呼び出しの入れ子、別スレッドでの操作、終了後のビュー利用は避けてください。外部への送信には[変更通知とOutbox](#変更通知と外部連携)を使えます。
+- キーの同一性は符号化後のバイト列で決まります。コーデックは複数の読み手が同時に呼び出せるようにします。
+
+## サンプル一覧
+
+`dotnet fsi` に続けて表のパスを指定します。たとえば範囲検索なら `dotnet fsi samples/Queries.fsx` です。
+
+| 実行するファイル | 確認できること |
+| --- | --- |
+| [samples/Reservation.fsx](samples/Reservation.fsx) | 在庫と予約の一括更新、同じ予約IDの再送 |
+| [samples/Durable.fsx](samples/Durable.fsx) | カウンターの永続化、復旧、チェックポイント |
+| [samples/Bag.fsx](samples/Bag.fsx) | 定員2名のチームで重複と定員超過だけを取り消す |
+| [samples/Indexes.fsx](samples/Indexes.fsx) | 商品カテゴリの変更直後に索引から商品が移動する |
+| [samples/Queries.fsx](samples/Queries.fsx) | 2ページ目も変更前の価格256円が見える。一意制約違反は拒否される |
+| [samples/Changes.fsx](samples/Changes.fsx) | 配信を2回試みても受信側の業務更新は1回になる |
+| [samples/Migration.fsx](samples/Migration.fsx) | 旧形式の3行を変換する。末尾に未使用の作業先を指定する（例 `./migration-demo`） |
+| [samples/Membership.fsx](samples/Membership.fsx) | ローカルの3ノードに1台を追加し、旧ノードを除外して再送結果を確認する |
 
 ## 複数行テーブルとセーブポイント
 
@@ -75,7 +220,7 @@ finally
 
 ## 二次索引と全件走査
 
-同じ値に複数の行が対応する場合は、DBを開く前に `DefineIndex` で等価検索用の索引を登録します。例えば上の `stocks` に対して、在庫数が0の商品をまとめて取得できます。
+同じ値に複数の行が対応する場合は、DBを開く前に `DefineIndex` で等価検索用の索引を登録します。上の例で在庫数が0の商品を検索するには、次の定義を `let reserve` の前に追加します。
 
 ```fsharp
 let byAvailable = schema.DefineIndex(stocks, "available", (fun s -> s.Available), Codec.int32)
@@ -96,6 +241,8 @@ let lowStock (db: IDatabase) =
 
 [実行サンプル](samples/Queries.fsx)では、部門と価格の複合索引を使って価格帯を絞り、途中で商品価格が変わっても同じ時点の結果をページ単位で読み取ります。
 
+たとえば InventoryApp で注文番号100以上200未満を最大20件取得するには、`run` 内で `let page = db.Read(fun v -> v.Range(orders, KeyRange.halfOpen 100 200, 20))` と書きます。注文番号に `Codec.orderedInt32` を使っているため、数値の順に検索できます。
+
 - `Scan(table, limit)`、`Choose`、`Fold` で件数制限、絞り込みと射影、集計ができます。
 - `Range` は主キー、`FindRange` は二次索引のバイト列の辞書順で検索します。整数の大小順には `Codec.orderedInt32` または `Codec.orderedInt64`、複合キーには `Codec.pair` を使います。従来の `Codec.int32` の保存形式は維持しています。
 - `OpenCursor` と `OpenIndexCursor` は確定済みの版を保持します。既定で同時64件、開始から1分です。`DefineUniqueIndex` で一意制約を設定すると、確定時に重複が残る更新をログへの記録前に中止します。
@@ -112,22 +259,7 @@ let lowStock (db: IDatabase) =
 
 ## 永続DBの運用
 
-以下は .NET 10 のF#プロジェクトで上の `Stock` 型を使う例です。F# Interactive では [Durable.fsx](samples/Durable.fsx) を参照してください。
-
-```fsharp
-let persistent = Schema()
-let inventory =
-    persistent.DefineSet("stocks", Durable, 1, (fun (s: Stock) -> s.Sku), Codec.string, Codec.json<Stock>)
-
-let saveStock directory (row: Stock) = task {
-    use! db = Db.openAsync persistent directory
-    return! db.Transact(fun tx ->
-        tx.Put(inventory, row)
-        Ok () : Result<unit, unit>)
-}
-```
-
-実際のアプリケーションでは起動時に一度開き、終了まで同じDBを使い回します。
+[InventoryApp](#自分のプロジェクトに組み込む) では `Db.openAsync schema directory` で永続DBを開いています。アプリケーションの再起動で保存先が変わらないよう、運用時は専用の絶対パスを設定します。
 
 - **保存先** — ローカルの専用ディレクトリを指定します。新規作成時は空の場所を使います。同じ保存先を同時には開けません。オープン失敗はタスクの例外になります。スキーマの照合対象は全テーブルの名前、種類、保存方式、版、キーと行の `FormatId`、明示的に版を指定した索引の定義です。行型やキー抽出規則を非互換に変更するときは版を上げ、[移行手順](docs/migration.md)に従ってください。
 - **コミット** — `Durable` の更新はトランザクションごとにログ（WAL）を追記し、`Flush(true)` 後に公開します。符号化後の変更集合は最大64 MiBです。`Memory` と `Durable` を一緒に読めますが、両方を同時に更新すると `Error (Failed MixedStorage)` で全件破棄します。
@@ -146,6 +278,8 @@ let openGrouped schema directory =
     let options = { DatabaseOptions.Default with MaxGroupCommitSize = 8 }
     Db.openAsyncWithOptions options schema directory
 ```
+
+InventoryApp で試す場合は `openGrouped` を `let run directory` の前に追加し、`use! db = Db.openAsync schema directory` を `use! db = openGrouped schema directory` に置き換えます。例のように1件ずつ完了を待つとグループ化されません。並行更新での違いは[性能計測](#性能計測)の `--group-commit` で確認できます。
 
 キューが空なら1件でもすぐに同期します。グループ内の更新関数は直前の変更を参照できるため、外部への送信や他の要求の完了待ちは避けてください。読み取りへの反映、変更通知、成功応答は同期後にトランザクション単位で行います。障害時には複数件が `CommitUnknown` になり得ます。再起動後は各要求の結果を個別に照合してください。
 
@@ -167,6 +301,8 @@ let inspect schema directory = task {
 }
 ```
 
+上の `options` を使うには、`run` で開く行を `use! db = Db.openAsyncWithOptions options schema directory` に変更します。`inspect` を別途呼ぶ場合は、同じ保存先を開いているDBを先に閉じます。稼働中の値は開いているDBの `db.Status` から直接取得できます。
+
 サイズと時間にはそれぞれ `None` を指定でき、両方を無効にすると手動のみになります。再起動で未反映のWALを復元した場合は、起動時にサイズを確認し、そこから時間を計ります。更新の成功を通知した後に自動実行するため、閾値はディスク使用量の上限ではありません。新旧の世代が両方入る空き容量を確保してください。
 
 `db.Status` は終了後も参照できます。`PendingWrites` はキュー内の待機数で、実行中の要求と同期を待つ処理済みの要求は含みません。`ActiveReaders` は実行中の読み取り数です。`State` が `DatabaseState.Faulted error` なら停止原因を確認し、保存先の問題を解消してから開き直してください。自動処理の失敗で先に成功した更新が取り消されることはありません。
@@ -182,7 +318,37 @@ let inspect schema directory = task {
 
 ## オンラインバックアップ
 
-`let! result = db.BackupAsync(path)` で稼働中の単体版から永続表を分割出力できます。`Backup.verifyAsync schema path` で検証し、`Db.restoreAsync schema path target` で別の空の保存先に復元します。`Memory` の行は保存しません。
+チェックポイントは同じDBの再起動を速くします。別の保存先に復元できるコピーを作るには `BackupAsync` を使います。`Memory` の行は含まれません。
+
+次の関数を InventoryApp の `let run directory` の前に追加すると、稼働中のDBからバックアップを取得し、検証して別のDBとして開けます。
+
+```fsharp
+let backupAndCheck (db: IDatabase) (folder: string) = task {
+    let root = Path.Combine(folder, System.Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory(root) |> ignore
+    let backup = Path.Combine(root, "backup")
+    let target = Path.Combine(root, "restored")
+    let! result = db.BackupAsync(backup)
+    match result with
+    | Error e -> failwithf "backup failed: %A" e
+    | Ok report ->
+        let! verified = Backup.verifyAsync schema backup
+        if verified <> report.Info then failwith "backup mismatch"
+        let! _ = Db.restoreAsync schema backup target
+        use! copy = Db.openAsync schema target
+        match copy.Read(fun v -> v.TryGet(orders, 100)) with
+        | Ok (Some order) -> printfn "restored order=%d backup=%s" order.Id backup
+        | other -> failwithf "order check failed: %A" other
+}
+```
+
+`run` の末尾、閉じ波括弧の直前に次の1行を追加して、先ほどと同じ `dotnet run` コマンドを実行します。
+
+```fsharp
+    do! backupAndCheck db (Path.Combine(directory, "..", "copies") |> Path.GetFullPath)
+```
+
+`restored order=100` が出れば復元先から注文を取得できています。実行ごとに `InventoryApp/copies` の下に別のフォルダーを作ります。保管時には `backup.manifest` とすべての `part-*.bin` をまとめてください。復元先には元のDBと異なる空の場所を指定します。検証・復元の失敗はタスクの例外になります。
 
 複製版はリーダーの `node.BackupAsync(path)` で成功・拒否の履歴も保存します。`Cluster.restoreAsync` は新しいクラスタIDで3台または5台分の初期データを作成します。単体版のバックアップからも初期投入できます。
 
@@ -203,15 +369,118 @@ dotnet fsi samples/Migration.fsx ./migration-demo
 
 クラスタでは全テーブルを `Durable` にします。各ノードに同じスキーマとコマンド処理を登録し、別々のディレクトリを使います。単体版のDBとクラスタの保存先は共有できません。
 
+### 1台のWindows PCで3ノードを試す
+
+[予約サンプル](samples/Squid.Reservations/Program.fs)に対し、HTTPで在庫を確認してから同じ注文を2回送ります。Debugビルドの後、`SQUID_*` 環境変数を設定していない新しいWindows PowerShellで以下をまとめて実行してください。Raft用のTCPポート18300〜18302とHTTP用の18400〜18402を使用します。
+
+この例はローカルの動作確認用です。読み取り用と更新用のトークンを生成し、選挙が終わるまで待ちます。最後に起動したサンプルの3プロセスを停止します。実行ごとに `.squid-cluster/demo-...` の下に3台分のデータが残ります。
+
+```powershell
+$dll = "samples/Squid.Reservations/bin/Debug/net10.0/Squid.Reservations.dll"
+$dir = ".squid-cluster/demo-$([Guid]::NewGuid().ToString('N'))"
+$nodes = @()
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+try {
+    $rng.GetBytes($bytes)
+    $env:SQUID_READ_TOKEN = [Convert]::ToBase64String($bytes)
+    $rng.GetBytes($bytes)
+    $env:SQUID_WRITE_TOKEN = [Convert]::ToBase64String($bytes)
+    $read = @{ Authorization = "Bearer $env:SQUID_READ_TOKEN" }
+    $write = @{ Authorization = "Bearer $env:SQUID_WRITE_TOKEN" }
+
+    foreach ($i in 0..2) {
+        $nodes += Start-Process dotnet -ArgumentList $dll,$i,$dir -PassThru -WindowStyle Hidden
+    }
+
+    $leader = $null
+    :election foreach ($attempt in 1..20) {
+        foreach ($port in 18400..18402) {
+            $url = "http://127.0.0.1:$port"
+            try {
+                $null = Invoke-RestMethod "$url/health/ready" -Headers $read -TimeoutSec 3 -ErrorAction Stop
+                $leader = $url
+                break election
+            } catch { continue }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $leader) { throw "Leader unavailable" }
+
+    $id = [Guid]::NewGuid()
+    Invoke-RestMethod "$leader/stock/apple" -Headers $read | ConvertTo-Json
+    foreach ($attempt in 1..2) {
+        Invoke-RestMethod -Method Post -Uri "$leader/reserve/$id/apple/2" -Headers $write | ConvertTo-Json
+    }
+    Invoke-RestMethod "$leader/stock/apple" -Headers $read | ConvertTo-Json
+} finally {
+    foreach ($node in $nodes) {
+        if (-not $node.HasExited) { Stop-Process -InputObject $node }
+    }
+    $rng.Dispose()
+    $env:SQUID_READ_TOKEN = $null
+    $env:SQUID_WRITE_TOKEN = $null
+    $read = $write = $null
+}
+```
+
+最初の在庫照会では `stock=10`、`orders=0`、最後には **`stock=8`、`orders=1`** となります。同じGUIDと内容の再送では、最初の結果を再利用します。別の注文を作成するときは新しくGUIDを発行してください。
+
+| HTTP操作 | 権限 | 用途 |
+| --- | --- | --- |
+| `GET /stock/{sku}` | 読み取り | 確定済みの残数と注文数を取得 |
+| `POST /reserve/{id}/{sku}/{quantity}` | 更新 | GUIDで注文を識別し、指定数量を予約 |
+| `GET /health/live` | 読み取り | HTTPプロセスが応答できるかを確認 |
+| `GET /health/local` | 読み取り | 接続先の役割とログの適用遅れを確認 |
+| `GET /health/ready` | 読み取り | このノードが過半数を確認して業務を受け付けられる場合に200、それ以外は503 |
+
+`/health/local` の遅れが0でも、分断中のノードが最新とは限りません。リーダー停止と再送を手動で試す場合は[フェイルオーバー手順](docs/cluster.md)を使います。複数ホストでは[相互TLSと認証の設定](docs/sessions.md)も確認してください。サンプルのHTTPはループバック専用です。
+
+### アプリケーションから使う
+
+クラスタ対応のプロジェクトには `dotnet add ../InventoryApp/InventoryApp.fsproj reference src/Squid.Cluster/Squid.Cluster.fsproj` のように参照を追加します。[ノードの起動例](docs/cluster.md#ライブラリとして使う)では `Cluster.options` にクラスタID、保存先、自ノードと全メンバーのエンドポイントを指定し、`Cluster.startAsync` にスキーマとコマンド処理を渡します。
+
 - リーダーの `ExecuteAsync(requestId, command)` は、変更集合と要求ID、応答をまとめて複製します。過半数の確定とローカル適用後に結果を返します。
 - `ReadAsync` は過半数への確認と適用待ちを行います。フォロワーや通信が途切れたリーダーから、古いデータを成功として返すことを防ぎます。
 - `ClusterClient` がリーダー探索、期限付きの再試行、結果照会を提供します。従来のGUID要求は履歴を全件保持します。セッション方式では連番順に更新し、受領済みの応答を `AcknowledgeAsync` で整理できます。
 - [セッションと認証の手順](docs/sessions.md)に、再送保証、Raft相互TLS、アプリケーションの認証と監査をまとめています。予約サンプルは読み取り用と更新用のトークンが必要です。
 - [ノード交換の手順](docs/membership.md)では、3台のうち1台を停止し、4台目を追加して追従を確認してから旧ノードを除外します。ビルド後に `dotnet fsi samples/Membership.fsx` で[交換例](samples/Membership.fsx)を実行できます。
 - `node.LocalStatus` で役割、適用位置、待機数、表別行数、要求履歴件数と応答サイズを確認できます。[受付上限とエラー別の再送手順](docs/cluster.md#受付制御と状態確認)も参照してください。
-- [診断とシステムイベント](docs/diagnostics.md)では `db.SubscribeSystem()` と `node.SubscribeSystem()` の使い方を説明しています。予約サンプルの `/health/live` はプロセスの応答、`/health/local` はローカル状態、`/health/ready` は過半数を確認できるリーダーかどうかを返します。いずれも認証が必要です。
+- [診断とシステムイベント](docs/diagnostics.md)では `db.SubscribeSystem()` と `node.SubscribeSystem()` でチェックポイント失敗やリーダー交代などを購読できます。通知が欠落して `ResyncRequired` が真になったら、`db.Status` や `node.LocalStatus` から現在の状態を取得します。
 
 [3プロセスの予約サンプル](samples/Squid.Reservations/Program.fs) · [クラスタのテスト](tests/Squid.Tests/ClusterTests.fs)
+
+## トラブルシューティング
+
+| 症状 | 確認すること |
+| --- | --- |
+| `dotnet fsi` が `Squid.dll` を見つけられない | ルートで `dotnet build squid.slnx -c Debug -m:1` を実行する。`Membership.fsx` にはテストプロジェクトの出力も必要 |
+| データが再起動で消えたように見える | `Memory` を使っていないか確認し、前回と今回の保存先を絶対パスで比較する |
+| 永続DBが開けない | 別プロセスで開いていないか、保存先の権限、テーブル名・版・コーデックを確認する。破損時は元ファイルを保全してバックアップから別の場所に復元する |
+| `InvalidTable` または `MixedStorage` | 開いたDBと同じ `Schema` から作ったテーブルを使う。まとめて更新する表の保存方式をそろえる |
+| `UniqueViolation` | エラーに含まれる表名と索引名を確認し、確定時に重複する値を解消する |
+| `Busy` やHTTP 429が増える | `db.Status.PendingWrites` や `node.LocalStatus.PendingRequests`、処理時間を確認する。長いコールバックや過剰な同時送信を減らす |
+| HTTP 401 / 403 | 3ノードとクライアントでトークンが一致しているか、更新に書き込み用トークンを使っているか確認する |
+| HTTP 503や更新中の通信断 | 過半数を確認できるリーダーを探す。処理結果が不明なら元の要求IDと内容を維持し、[再送手順](docs/cluster.md#受付制御と状態確認)に従う |
+
+## テストと障害試験
+
+冒頭のDebugビルド後、次のコマンドで自動テストを実行できます。障害試験は独立した試験用データと証明書で子プロセスを起動します。
+
+```powershell
+dotnet test squid.slnx -c Debug --no-build -m:1
+dotnet run --project tools/Squid.Drill -c Release -- --local
+```
+
+障害試験ではリーダー停止、分断、証明書更新、ノード交換中の過半数喪失、全台再起動を検証します。終了コード0と、出力されたJSONLの `summary` にある `passed=true` を確認します。直近の記録をPowerShellで再検査するには次を実行します。
+
+```powershell
+$journal = Get-ChildItem -LiteralPath .squid-drill -Filter '*.jsonl' |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+./tools/Test-DrillJournal.ps1 -Path $journal.FullName
+```
+
+現行シナリオの期待値は `Attempts=8`、`Confirmed=5`、`Unresolved=0`、`DiagnosticsChecked=True` です。[CI・障害試験の手順と測定結果](docs/drill.md)に、記録の読み方と独立したホストでの試験手順をまとめています。
 
 ## 性能計測
 
