@@ -1,8 +1,10 @@
 # Squid の開発計画 — Phase 5 以降
 
-**Phase 13 まで実装済み。** 並列更新の計測結果から、単体版の[グループコミット](group-commit.md)を採用した。Phase 7 の別ホスト間の通信試験が残る。
+**Phase 15 実装済み。** [診断とシステムイベント](diagnostics.md)を追加し、WindowsとWSL2のUbuntuで検証した。独立した3ホストでの試験は未実施で、[SSHでの実行手順](drill.md#3-独立したホストで実行する場合)を残した。
 
-対象は [Phase 13 までの実装](design.md) と Erlang/OTP 29 系の Mnesia。F# のアプリケーションで在庫・予約のような複数行の整合性が必要な処理を長期運用する想定で優先順位を付けた。実装済みのAPIは [README](../README.md) を参照。
+[Phase 14〜21の計画](roadmap-14.md)では、Phase 16〜17で接続先更新、災害復旧を整え、Phase 18の負荷試験から必要な拡張を選ぶ。
+
+対象は [現在の設計](design.md) と Erlang/OTP 29 系の Mnesia。F# のアプリケーションで在庫・予約のような複数行の整合性が必要な処理を長期運用する想定で優先順位を付けた。実装済みのAPIは [README](../README.md) を参照。
 
 ## 1. 優先順位と依存関係
 
@@ -17,6 +19,8 @@
 | 11 | 同じ主キーの複数行や部分ロールバックを扱う | 8・9 のキーと索引の規則 | 実装済み |
 | 12 | 稼働中に故障ノードを交換し、構成を変更する | 6〜8、DotNext の再構成検証 | 実装済み |
 | 13 | 並行する永続更新のWAL同期をまとめる | 5 の計測、単体版の障害復旧 | 実装済み |
+| 14 | CIと複数プロセスによる障害・復旧試験 | 7、12、13 | ローカル検証完了・3ホストは手順のみ |
+| 15 | 診断値とシステムイベントで障害・遅延を調べる | 5、10、14 | 実装済み |
 
 **複数ホストへ展開する場合**は Phase 7 の別ホスト間の通信試験を先行する。
 
@@ -28,14 +32,14 @@ Squid は型付きの `set` と `bag`、主キーと二次索引の範囲検索�
 | --- | --- | --- |
 | [テーブル種別](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `set`、`ordered_set`、`bag` | `set` は同じキーへの書き込みで置換。`bag` は同じキーの異なる行を保持 | 範囲検索と順序を保つキー形式を提供。専用の `ordered_set` 型はない |
 | [検索と走査](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) の `match_object`、継続付き `select`、QLC | 絞り込み、射影、集計、期限付きカーソルを提供。検索条件の最適化や結合計画はない | 汎用クエリ言語は保留 |
-| [索引管理](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) の実行中の追加・削除 | DBを開く前に二次索引を登録し、復旧後に再構築する。版付きの定義は移行時に検証 | オンライン構築は保留 |
+| [索引管理](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) の実行中の追加・削除 | DBを開く前に二次索引を登録し、復旧後に再構築する。版付きの定義は移行時に検証 | 停止時間が制約ならPhase 19で検討 |
 | [スキーマ操作](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) のテーブル作成・削除、`transform_table` | 起動時に固定。バックアップを介して別の保存先へ型付きで変換できる | 稼働中の変更は今後の検討対象 |
 | [トランザクション](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) の二相ロック、再試行、入れ子 | 単体は更新を直列化し、読み取りはスナップショットを参照。セーブポイントで部分的な取り消しが可能 | 独立したトランザクションの再入は禁止。単一ライターを維持して一括同期を追加 |
 | [dirty 操作と原子的カウンター](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) | `UpdateIf` と `Increment` を通常の確定経路で実行する | Raft を迂回する書き込みは採用しない |
-| [保存方式](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `ram_copies`、`disc_copies`、`disc_only_copies` | 単体は `Memory` と `Durable`。両方の同時更新は拒否。複製版は全表 `Durable`。どちらも全行をメモリに保持 | 混在更新の制約は維持。ディスク主体の方式は保留 |
-| [配置と分割](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のテーブル別レプリカ、`local_content`、フラグメント | DB全体を1つのRaftグループで複製。ノード固有表や分割配置はない | DB単位の構成変更は実装済み。表別配置と分割は保留 |
+| [保存方式](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `ram_copies`、`disc_copies`、`disc_only_copies` | 単体は `Memory` と `Durable`。両方の同時更新は拒否。複製版は全表 `Durable`。どちらも全行をメモリに保持 | 混在更新の制約は維持。容量が制約ならPhase 20で検討 |
+| [配置と分割](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のテーブル別レプリカ、`local_content`、フラグメント | DB全体を1つのRaftグループで複製。ノード固有表や分割配置はない | DB単位の構成変更は実装済み。業務単位の分割はPhase 21の候補 |
 | [位置透過性](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) と [表ごとの majority 設定](https://www.erlang.org/doc/apps/mnesia/mnesia.html) | `ClusterClient` がリーダーを探索する。複製版では更新・最新読み取りに過半数が必要 | 過半数の要件は維持 |
-| [イベント購読](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のシステム・表・アクティビティ通知 | テーブルの変更通知と、業務イベントの永続的な送信待ちを提供 | システム全体やトランザクション単位の購読は未対応 |
+| [イベント購読](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のシステム・表・アクティビティ通知 | テーブルの変更通知と、業務イベントの永続的な送信待ちを提供 | [システムイベント](diagnostics.md)に対応。トランザクション単位の購読は保留 |
 | [管理情報](https://www.erlang.org/doc/apps/mnesia/mnesia_chap7.html) の `system_info`、`table_info` | `db.Status` と `node.LocalStatus` で表別件数、単体のWAL長、複製版の要求履歴などを取得できる | [単体の診断](../README.md#自動実行の設定と状態確認)と[複製版の診断](cluster.md#受付制御と状態確認) |
 | [チェックポイント、バックアップ、復元、フォールバック](https://www.erlang.org/doc/apps/mnesia/mnesia_chap7.html) | ローカル復旧用のチェックポイントと、独立保管できる論理バックアップを提供 | [別環境への復元](backup.md)に対応。稼働中の上書き復元は保留 |
 
@@ -48,7 +52,7 @@ Squid は型付きの `set` と `bag`、主キーと二次索引の範囲検索�
 | [クラスタの待機処理](../src/Squid.Cluster/Cluster.fs)はノードごとに有界 | `QueueFull` と `QueueTimeout` はハンドラー実行前の失敗 | クライアントが期限内に再試行 |
 | [応答の復号](../src/Squid.Cluster/Cluster.fs)は確定後にも失敗し得る | `CommittedReplyError` を受けて別IDで再送すると二重更新の恐れがある | 元のキーで `LookupAsync` または `LookupSessionAsync` を使う |
 | [JSONコーデック](../src/Squid/Schema.fs)の形式IDは型にかかわらず `json-utf8`。[スキーマ照合](../src/Squid/Checkpoint.fs)だけでは関数の意味の違いを検出できない | 同じ版のまま行型、キー抽出規則、コマンド処理を変えると不一致を見落とし得る | 8 で明示的な契約版、互換性試験、移行手順 |
-| [クラスタ構成](../src/Squid.Cluster/Membership.fs)は各ノードで永続化する | アドレスを変更してもDBの識別子は変わらない。クライアント側の接続先は自動更新されない | [交換手順](membership.md)に沿って追従を確認し、接続先と証明書の信頼設定を更新 |
+| [クラスタ構成](../src/Squid.Cluster/Membership.fs)は各ノードで永続化する | アドレスを変更してもDBの識別子は変わらない。クライアント側の接続先は自動更新されない | [交換手順](membership.md)に沿って追従を確認し、接続先と証明書の信頼設定を更新。Phase 16で接続先の自動更新を計画 |
 
 ## 4. Phase 5 の実装と検証
 

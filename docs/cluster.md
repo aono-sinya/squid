@@ -121,6 +121,8 @@ let options =
 
 `QueueCapacity = 0` なら処理中の追加要求をすぐ拒否します。`node.LocalStatus` から待機数 `PendingRequests`、上限 `QueueCapacity`、役割 `Role`、適用済みのRaftログ位置 `AppliedIndex`、表別行数 `TableRows` を取得できます。`ReceiptCount` は現在保持する成功・拒否の応答数、`ResponseBytes` はその合計バイト数です。このうち従来のGUID方式の分を `LegacyReceiptCount` と `LegacyResponseBytes` で確認できます。`SessionCount` は失効済みも含みます。バイト数にはIDやダイジェスト、管理領域を含みません。
 
+[ヘルスチェックとシステムイベント](diagnostics.md)で生存、ローカルの適用遅れ、過半数を確認した業務受付可否を分けて観測できます。`ApplyLag = 0` だけでは最新性を保証できません。
+
 これらは通信せずに取得するローカル診断値です。フォロワーの適用遅延やリーダー交代があるため、業務上の判定には `ReadAsync` を使います。エラーが発生しても、同じ業務要求には同じIDと内容を使ってください。
 
 | 応答 | 呼び出し側の扱い |

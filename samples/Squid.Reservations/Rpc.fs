@@ -10,6 +10,7 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Squid
 open Squid.Cluster
@@ -39,6 +40,25 @@ type Access(reader: string, writer: string) =
         if decision <> 200 then return Results.StatusCode decision
         else return! action ()
     }
+
+/// Process liveness, local observations and a strong leader probe are independent.
+let mapHealth (app: WebApplication) (access: Access) (node: ClusterNode<'C,'R>) =
+    let route path op action =
+        app.MapGet(path, Func<HttpContext,Task<IResult>>(fun context ->
+            context.Response.Headers.CacheControl <- "no-store"
+            access.Protect(context,op,false,action))) |> ignore
+    route "/health/live" "live" (fun () -> Task.FromResult(Results.Ok()))
+    route "/health/local" "local" (fun () ->
+        let s = node.LocalStatus
+        Task.FromResult(Results.Ok {| running = s.IsRunning; role = string s.Role
+                                      committed = s.CommittedIndex; applied = s.AppliedIndex; lag = s.ApplyLag
+                                      pending = s.PendingRequests; rejected = s.QueueRejections
+                                      timeouts = s.QueueTimeouts; noQuorum = s.NoQuorumFailures
+                                      unknown = s.UnknownOutcomes |}))
+    route "/health/ready" "ready" (fun () -> task {
+        let! ready = node.CheckReadinessAsync()
+        return if Result.isOk ready then Results.Ok() else Results.StatusCode 503
+    })
 
 let private status code = { Code = code; Payload = [||]; Hint = -1; Reason = "" }
 

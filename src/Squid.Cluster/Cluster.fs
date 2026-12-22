@@ -25,10 +25,23 @@ type NodeOptions =
 [<RequireQualifiedAccess>]
 type NodeRole = Leader | Follower | NoKnownLeader | Stopped
 
+[<RequireQualifiedAccess>]
+type ClusterEvent =
+    | RoleChanged of NodeRole
+    | MemberAdded of address: string
+    | MemberRemoved of address: string
+    | Stopped of reason: string option
+
 /// Local observations only. They may lag the leader and never establish a quorum.
 type LocalNodeStatus =
     { Role: NodeRole
       AppliedIndex: int64
+      CommittedIndex: int64
+      StopReason: string option
+      QueueRejections: int64
+      QueueTimeouts: int64
+      NoQuorumFailures: int64
+      UnknownOutcomes: int64
       ReceiptCount: int
       ResponseBytes: int64
       LegacyReceiptCount: int
@@ -38,6 +51,9 @@ type LocalNodeStatus =
       ActiveCursors: int
       QueueCapacity: int
       TableRows: Map<string, int> }
+    member this.IsRunning = this.Role <> NodeRole.Stopped
+    /// Locally known committed entries only. An isolated voter can have zero lag.
+    member this.ApplyLag = max 0L (this.CommittedIndex - this.AppliedIndex)
 
 type Commands<'Command, 'Reply> =
     { Command: Codec<'Command>
@@ -122,11 +138,45 @@ type ClusterNode<'Command, 'Reply> internal
     let admission = obj()
     let mutable admitted = 0
     let mutable finalIndex = None
+    let mutable stopReason = None
+    let mutable rejections = 0L
+    let mutable timeouts = 0L
+    let mutable quorumFailures = 0L
+    let mutable unknown = 0L
+    let events = SystemHub<ClusterEvent>()
     let sourceDirectory = Path.GetDirectoryName lease.Name
     let clusterId = options.ClusterId
     let local = Membership.endpoint options.Transport.PublicEndPoint
 
     let leader () = Option.ofObj raft.Leader |> Option.map (fun member' -> member'.EndPoint)
+
+    do
+        raft.add_LeaderChanged(Action<_,_>(fun _ elected ->
+            if not lifetime.IsCancellationRequested then
+                let role =
+                    if isNull elected then NodeRole.NoKnownLeader
+                    elif elected.IsRemote then NodeRole.Follower
+                    else NodeRole.Leader
+                events.Publish(ClusterEvent.RoleChanged role)))
+        raft.add_MemberAdded(Action<_,_>(fun _ e ->
+            if not lifetime.IsCancellationRequested then
+                events.Publish(ClusterEvent.MemberAdded(string e.PeerAddress))))
+        raft.add_MemberRemoved(Action<_,_>(fun _ e ->
+            // Raft also tears down its peer list during local shutdown.
+            if not lifetime.IsCancellationRequested then
+                events.Publish(ClusterEvent.MemberRemoved(string e.PeerAddress))))
+
+    let barrier ticket token = task {
+        let started = Metrics.start Metrics.barrier
+        try do! raft.ApplyReadBarrierAsync(ticket, ReadBarrierType.Strong, token)
+        finally Metrics.finish Metrics.barrier started
+    }
+
+    let waitForApply index token = task {
+        let started = Metrics.start Metrics.applyWait
+        try do! wal.WaitForApplyAsync(index,token)
+        finally Metrics.finish Metrics.applyWait started
+    }
 
     let reply receipt =
         // The receipt already proves commitment, even if the application codec is broken.
@@ -165,8 +215,8 @@ type ClusterNode<'Command, 'Reply> internal
                     else
                         use linked = CancellationTokenSource.CreateLinkedTokenSource(token, leadership)
                         // Resolve earlier proposals before evaluating a new command.
-                        do! raft.ApplyReadBarrierAsync(ticket.Value, ReadBarrierType.Strong, linked.Token)
-                        do! wal.WaitForApplyAsync(wal.LastEntryIndex, linked.Token)
+                        do! barrier ticket.Value linked.Token
+                        do! waitForApply wal.LastEntryIndex linked.Token
                         linked.Token.ThrowIfCancellationRequested()
                         return! operation ticket.Value linked.Token
             finally gate.Release() |> ignore
@@ -185,9 +235,26 @@ type ClusterNode<'Command, 'Reply> internal
         | Error error -> return Error (LocalError error)
         | Ok () ->
             match enter () with
-            | Error error -> return Error error
+            | Error error ->
+                if error = QueueFull then
+                    Interlocked.Increment(&rejections) |> ignore
+                    Metrics.count Metrics.queueFull 1L
+                return Error error
             | Ok () ->
-                try return! runAdmitted operation
+                try
+                    let! result = runAdmitted operation
+                    match result with
+                    | Error QueueTimeout ->
+                        Interlocked.Increment(&timeouts) |> ignore
+                        Metrics.count Metrics.queueTimeout 1L
+                    | Error NoQuorum ->
+                        Interlocked.Increment(&quorumFailures) |> ignore
+                        Metrics.count Metrics.noQuorum 1L
+                    | Error OutcomeUnknown ->
+                        Interlocked.Increment(&unknown) |> ignore
+                        Metrics.count Metrics.outcomeUnknown 1L
+                    | _ -> ()
+                    return result
                 finally lock admission (fun () -> admitted <- admitted - 1)
     }
 
@@ -196,8 +263,10 @@ type ClusterNode<'Command, 'Reply> internal
         else
             let entry = BinaryLogEntry(Term = ticket.Term, Content = ReadOnlyMemory<byte>(content))
             try
-                do! raft.ReplicateAsync(entry, token)
-                do! wal.WaitForApplyAsync(wal.LastCommittedEntryIndex, token)
+                let started = Metrics.start Metrics.replication
+                try do! raft.ReplicateAsync(entry, token)
+                finally Metrics.finish Metrics.replication started
+                do! waitForApply wal.LastCommittedEntryIndex token
                 return Ok ()
             with _ -> return Error OutcomeUnknown
     }
@@ -262,10 +331,10 @@ type ClusterNode<'Command, 'Reply> internal
                         else raft.RemoveMemberAsync(endpoint, token)
                     if not accepted then return Error OutcomeUnknown
                     else
-                        do! wal.WaitForApplyAsync(wal.LastEntryIndex,token)
+                        do! waitForApply wal.LastEntryIndex token
                         let! _ = awaitConfig target token
-                        do! raft.ApplyReadBarrierAsync(ticket, ReadBarrierType.Strong, token)
-                        do! wal.WaitForApplyAsync(wal.LastEntryIndex,token)
+                        do! barrier ticket token
+                        do! waitForApply wal.LastEntryIndex token
                         let! confirmed = awaitConfig target token
                         return Ok confirmed
                 with _ -> return Error OutcomeUnknown
@@ -312,15 +381,19 @@ type ClusterNode<'Command, 'Reply> internal
             let mutable failure = None
             try do! raft.StopAsync(CancellationToken.None)
             with ex -> failure <- Some ex
-            lock admission (fun () -> finalIndex <- Some wal.LastAppliedIndex)
+            lock admission (fun () -> finalIndex <- Some (wal.LastAppliedIndex,wal.LastCommittedEntryIndex))
             // Close every owner in dependency order before releasing the membership file.
             for resource in [raft :> IAsyncDisposable; wal; machine] do
                 try do! resource.DisposeAsync()
                 with ex -> if failure.IsNone then failure <- Some ex
             match failure with
-            | Some ex -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+            | Some ex ->
+                lock admission (fun () -> stopReason <- Some ex.Message)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
             | None -> ()
         finally
+            events.Publish(ClusterEvent.RoleChanged NodeRole.Stopped)
+            events.Close(ClusterEvent.Stopped stopReason)
             machine.Notifications.Close()
             membership.Dispose()
             lease.Dispose()
@@ -340,16 +413,20 @@ type ClusterNode<'Command, 'Reply> internal
 
     /// Does not contact peers. Use ReadAsync for business decisions.
     member this.LocalStatus =
-        let role, position, pending =
+        let role, (position, committed), pending, reason =
             lock admission (fun () ->
                 let role =
                     if lifetime.IsCancellationRequested then NodeRole.Stopped
                     elif this.IsLeader then NodeRole.Leader
                     elif (leader ()).IsSome then NodeRole.Follower
                     else NodeRole.NoKnownLeader
-                role, Option.defaultWith (fun () -> wal.LastAppliedIndex) finalIndex, max 0 (admitted - 1))
+                let indexes = Option.defaultWith (fun () -> wal.LastAppliedIndex,wal.LastCommittedEntryIndex) finalIndex
+                role, indexes, max 0 (admitted - 1), stopReason)
         let applied = machine.Current
         { Role = role; AppliedIndex = position; PendingRequests = pending
+          CommittedIndex = committed; StopReason = reason
+          QueueRejections = Interlocked.Read(&rejections); QueueTimeouts = Interlocked.Read(&timeouts)
+          NoQuorumFailures = Interlocked.Read(&quorumFailures); UnknownOutcomes = Interlocked.Read(&unknown)
           ActiveCursors = cursors.Count
           QueueCapacity = options.QueueCapacity
           ReceiptCount = applied.ReceiptCount; ResponseBytes = applied.ResponseBytes
@@ -376,6 +453,17 @@ type ClusterNode<'Command, 'Reply> internal
             let! p = progress token
             return if p.Ready then Ok p.Configuration else Error NoQuorum
         })
+
+    /// Tests current admission and strong quorum readiness, without executing a command.
+    member this.CheckReadinessAsync() = task {
+        let! result = this.GetMembershipAsync()
+        return Result.map ignore result
+    }
+
+    /// Local role and membership notifications are hints. Refresh after a gap.
+    member _.SubscribeSystem(?capacity: int) =
+        if lifetime.IsCancellationRequested then Error Closed
+        else events.Subscribe capacity
 
     member this.WaitForCatchUpAsync(expected: ClusterMembership) = task {
         use timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
@@ -493,7 +581,10 @@ type ClusterNode<'Command, 'Reply> internal
                     | Error message -> return Error (LocalError (CodecError message))
                     | Ok request ->
                         let session = Session(owner, tables, current.Root)
-                        match session.RunTransaction(fun tx -> commands.Handle tx request) with
+                        let started = Metrics.start Metrics.clusterCallback
+                        let decision = session.RunTransaction(fun tx -> commands.Handle tx request)
+                        Metrics.finish Metrics.clusterCallback started
+                        match decision with
                         | Error error -> return Error (LocalError error)
                         | Ok (result, changes, _) ->
                             let accepted, response, changes =

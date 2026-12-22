@@ -4,7 +4,7 @@ F# / .NET 10 で使う組み込み型DBです。型付きテーブルと、複�
 
 複数ノードを使う場合は、[Squid.Cluster](src/Squid.Cluster/Squid.Cluster.fsproj) で3台または5台でRaftクラスタを起動できます。稼働中の[ノード交換と構成変更](docs/membership.md)にも対応します。[クラスタの起動手順](docs/cluster.md)では、HTTPで在庫を予約し、リーダー交代後に同じ要求を再送します。
 
-[Mnesiaとの機能比較とPhase 5以降の開発計画](docs/roadmap.md)に、現在の制約、実装の優先順位、各段階の完了条件をまとめています。
+[Mnesiaとの機能比較とPhase 5〜15の実装状況](docs/roadmap.md) · [Phase 14〜21の開発計画と完了条件](docs/roadmap-14.md)
 
 ## 動かし方
 
@@ -19,6 +19,8 @@ dotnet fsi samples/Queries.fsx
 dotnet fsi samples/Changes.fsx
 dotnet fsi samples/Bag.fsx
 ```
+
+クラスタ障害試験は `dotnet run --project tools/Squid.Drill -c Release -- --local` で実行できます。試験専用の一時DBと証明書を使い、リーダー停止、分断、証明書更新、交換中の過半数喪失、全台再起動を検証します。[CI・障害試験の手順と測定結果](docs/drill.md)に、記録の検査と別ホストでの実行方法をまとめています。
 
 [予約のサンプル](samples/Reservation.fsx) は、在庫1個から予約を登録します。同じ予約IDでの再送は最初の結果を返し、別IDでの予約は `Error (Aborted OutOfStock)` になります。最後の在庫は0個です。
 
@@ -207,6 +209,7 @@ dotnet fsi samples/Migration.fsx ./migration-demo
 - [セッションと認証の手順](docs/sessions.md)に、再送保証、Raft相互TLS、アプリケーションの認証と監査をまとめています。予約サンプルは読み取り用と更新用のトークンが必要です。
 - [ノード交換の手順](docs/membership.md)では、3台のうち1台を停止し、4台目を追加して追従を確認してから旧ノードを除外します。ビルド後に `dotnet fsi samples/Membership.fsx` で[交換例](samples/Membership.fsx)を実行できます。
 - `node.LocalStatus` で役割、適用位置、待機数、表別行数、要求履歴件数と応答サイズを確認できます。[受付上限とエラー別の再送手順](docs/cluster.md#受付制御と状態確認)も参照してください。
+- [診断とシステムイベント](docs/diagnostics.md)では `db.SubscribeSystem()` と `node.SubscribeSystem()` の使い方を説明しています。予約サンプルの `/health/live` はプロセスの応答、`/health/local` はローカル状態、`/health/ready` は過半数を確認できるリーダーかどうかを返します。いずれも認証が必要です。
 
 [3プロセスの予約サンプル](samples/Squid.Reservations/Program.fs) · [クラスタのテスト](tests/Squid.Tests/ClusterTests.fs)
 
@@ -216,6 +219,7 @@ dotnet fsi samples/Migration.fsx ./migration-demo
 dotnet run --project benchmarks/Squid.Benchmarks -c Release
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --no-metrics
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --group-commit
+dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --diagnostics
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --soak 3600
 ```
 
@@ -229,7 +233,7 @@ dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --soak 3600
 | Bytes/op | プロセス全体のマネージド割り当て量の差分を処理件数で割った概算値 |
 | Recovery | スナップショット読み込み、WAL再生、索引再構築を含む再オープン5回の中央値（ミリ秒） |
 
-.NET の `Meter` 名 `Squid` で `squid.writer.queue.wait`、`squid.wal.sync`、`squid.checkpoint.duration`、`squid.cluster.queue.wait` のヒストグラムを購読できます。単位はミリ秒で、主キーや要求IDは記録しません。`--no-metrics` ではリスナーを登録せず、同じ負荷で計測コストを比較できます。
+.NET の `Meter` 名 `Squid` でキュー待ち、ログ同期、グループ件数、合意待ち、エラー件数などを購読できます。メトリクスは容量制限付きのキューから非同期で配信します。`--diagnostics` で購読の有無を比較できます。[指標一覧と計測例](docs/diagnostics.md)も参照してください。
 
 [継続負荷試験](benchmarks/Squid.Benchmarks/Soak.fs)の `--soak 秒数` は、単体版と同一プロセスのローカルTCP 3ノードで各1行を更新し、毎回新しい要求IDを使います。単体の閾値は64 KiBです。5秒または1万組ごとに区間のp95・p99、WALの現在長と累計追記量、自動実行回数、履歴件数と応答バイト数、プロセス全体の最大ワーキングセットを出力します。最後に両方を再起動し、値と履歴を照合して復旧時間を出力します。複製版の復旧時間にはリーダー選出と過半数確認を含みます。長時間の実行では履歴が増えるため空き容量を監視してください。
 

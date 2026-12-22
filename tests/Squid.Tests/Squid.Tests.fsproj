@@ -19,6 +19,7 @@
     <Compile Include="ChangeTests.fs" />
     <Compile Include="BagTests.fs" />
     <Compile Include="MembershipTests.fs" />
+    <Compile Include="DiagnosticsTests.fs" />
     <Content Include="Fixtures/**/*" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="Program.fs" />
   </ItemGroup>

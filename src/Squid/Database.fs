@@ -13,6 +13,7 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
     let mutable root = initialRoot
     let cursors = CursorPool(owner, tables, options.Cursors)
     let notifications = ChangeHub()
+    let events = SystemHub<DatabaseEvent>()
     let mutable durability = store |> Option.map _.Status
     let mutable finalCounts = None
     let counts (snapshot: State.Root) =
@@ -59,7 +60,10 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
                 Ok ()
             with ex ->
                 let cause = if automatic then IO.IOException($"Automatic checkpoint: {ex.Message}", ex) :> exn else ex
-                Error (failStorage cause)
+                let error = failStorage cause
+                Metrics.count Metrics.checkpointFailed 1L
+                events.Publish(DatabaseEvent.CheckpointFailed(automatic,error))
+                Error error
 
     let checkpointDue (d: DurabilityStatus) =
         Option.exists (fun size -> d.WalBytes >= size) options.CheckpointWalBytes
@@ -85,6 +89,8 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
     let staged = ResizeArray<StagedCommit>()
 
     let resolve synced =
+        if synced then Metrics.record Metrics.groupSize (float staged.Count)
+        else Metrics.count Metrics.commitUnknown (int64 staged.Count)
         for commit in staged do commit.Resolve synced
         staged.Clear()
 
@@ -124,6 +130,7 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
             lock gate (fun () ->
                 finalCounts <- Some last
                 Volatile.Write(&root, State.empty))
+            events.Close(DatabaseEvent.Stopped fault)
     }
 
     let submit reject operation =
@@ -143,7 +150,9 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
                 queuedAt <- Metrics.start Metrics.queueWait
                 if closed then Task.FromResult(reject Closed)
                 elif queue.Writer.TryWrite run then completion.Task
-                else Task.FromResult(reject Busy))
+                else
+                    Metrics.count Metrics.busy 1L
+                    Task.FromResult(reject Busy))
 
     // A read-only result, abort or memory change can depend on a staged frame.
     // Resolve that prefix first, suppressing dependent results on I/O failure.
@@ -163,10 +172,14 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
             complete (afterFlush (Failed >> Error) (fun () -> Error (Failed error)))
         | Ok frame ->
             let status =
-                try Some (disk.Stage frame)
+                try
+                    let started = Metrics.start Metrics.append
+                    try Some (disk.Stage frame)
+                    finally Metrics.finish Metrics.append started
                 with ex ->
                     failStorage ex |> ignore
                     resolve false
+                    Metrics.count Metrics.commitUnknown 1L
                     None
             match status with
             | None -> complete (Error CommitUnknown)
@@ -191,7 +204,10 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
             else staged[staged.Count - 1].After
         let finish result = complete (afterFlush (Failed >> Error) (fun () -> result))
         let session = Session(owner, tables, before)
-        match session.RunTransaction callback with
+        let started = Metrics.start Metrics.callback
+        let result = session.RunTransaction callback
+        Metrics.finish Metrics.callback started
+        match result with
         | Error error -> finish (Error (Failed error))
         | Ok (Error reason, _, _) -> finish (Error (Aborted reason))
         | Ok (Ok value, changes, _) when changes.IsEmpty -> finish (Ok value)
@@ -207,6 +223,10 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
                     Ok value))
 
     interface IDatabase with
+        member _.SubscribeSystem(capacity) =
+            if lock gate (fun () -> closed) then Error Closed
+            else events.Subscribe capacity
+
         member _.Subscribe(table, capacity) =
             if lock gate (fun () -> closed) then Error Closed
             else notifications.Subscribe(owner, table, capacity)

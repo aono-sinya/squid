@@ -4,3 +4,5 @@
 TestResults/
 .squid-sample/
 .squid-cluster/
+.squid-drill/
+.squid-drill-hosts

@@ -120,6 +120,7 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     equal 7 value
     do! g.Stop old
     let! current = get (node.GetMembershipAsync())
+    use events = node.SubscribeSystem() |> require
     let! receiver = g.Join 3 current
     Assert.False receiver.Ready
     let! invalid = node.AddMemberAsync(current,{receiver with Configuration = {receiver.Configuration with DatabaseId = "wrong"}})
@@ -140,6 +141,12 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     | result -> failwithf "Stale configuration accepted %A" result
     let! final = get (node.RemoveMemberAsync(expanded,g.Address old,proofs))
     equal (survivors |> List.map g.Address |> List.sortBy string) final.Members
+    let observed = ResizeArray<ClusterEvent>()
+    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+    while not (observed.Contains(ClusterEvent.MemberRemoved(string (g.Address old)))) do
+        let! item = get (events.ReadAsync deadline.Token)
+        observed.Add item.Event
+    Assert.Contains(ClusterEvent.MemberAdded(string (g.Address 3)),observed)
     do! g.StopAll()
     do! g.StartAll survivors
     let! _,next,restarted = g.Leader()

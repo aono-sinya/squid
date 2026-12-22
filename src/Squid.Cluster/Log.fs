@@ -207,13 +207,19 @@ type internal Machine(directory, identity, tables, snapshotEvery: int) =
     override _.PersistAsync(writer, token) =
         let state = Volatile.Read(&applied)
         ValueTask(task {
-            for bytes in LogFormat.blocks identity state do
-                do! writer.WriteAsync(ReadOnlyMemory<byte>(bytes), Nullable(), token)
+            let started = Metrics.start Metrics.snapshotWrite
+            try
+                for bytes in LogFormat.blocks identity state do
+                    do! writer.WriteAsync(ReadOnlyMemory<byte>(bytes), Nullable(), token)
+            finally Metrics.finish Metrics.snapshotWrite started
         })
 
     override _.RestoreAsync(file, _) =
-        let next = LogFormat.restore identity tables file
-        notifications.Replace(fun () -> Volatile.Write(&applied, next))
-        restored <- true
-        sinceSnapshot <- 0
-        ValueTask()
+        let started = Metrics.start Metrics.snapshotRestore
+        try
+            let next = LogFormat.restore identity tables file
+            notifications.Replace(fun () -> Volatile.Write(&applied, next))
+            restored <- true
+            sinceSnapshot <- 0
+            ValueTask()
+        finally Metrics.finish Metrics.snapshotRestore started

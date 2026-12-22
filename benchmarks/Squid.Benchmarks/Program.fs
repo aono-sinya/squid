@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.Diagnostics.Metrics
 open System.IO
+open System.Threading
 open System.Threading.Tasks
 open Squid
 
@@ -17,9 +18,15 @@ let require = function
     | Ok value -> value
     | Error error -> failwithf "Operation failed: %A" error
 
-// Measurements come from the single writer. Read them only after all its tasks finish.
+// The delivery queue has a single consumer. Drain it at measurement boundaries.
 let waits = ResizeArray<double>()
 let syncs = ResizeArray<double>()
+let sizes = ResizeArray<double>()
+
+let drain () = task {
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    do! MetricDelivery.flushAsync timeout.Token
+}
 
 let listen () =
     let listener = new MeterListener()
@@ -29,7 +36,9 @@ let listen () =
         match instrument.Name with
         | "squid.writer.queue.wait" -> waits.Add value
         | "squid.wal.sync" -> syncs.Add value
+        | "squid.wal.group.size" -> sizes.Add value
         | _ -> ())
+    listener.SetMeasurementEventCallback<int64>(fun _ _ _ _ -> ())
     listener.Start()
     listener
 
@@ -41,12 +50,19 @@ let average (samples: ResizeArray<double>) =
 
 let measure label iterations (operation: double[] -> Task) = task {
     let latencies = Array.zeroCreate<double> iterations
+    do! drain ()
+    let drops = MetricDelivery.droppedCount ()
     waits.Clear()
     syncs.Clear()
+    sizes.Clear()
     let allocated = GC.GetTotalAllocatedBytes(true)
     let start = Stopwatch.GetTimestamp()
     do! operation latencies
     let seconds = Stopwatch.GetElapsedTime(start).TotalSeconds
+    do! drain ()
+    if MetricDelivery.droppedCount () <> drops then failwith "Incomplete measurement: metrics queue overflow."
+    if sizes.Count <> syncs.Count || (sizes.Count > 0 && Seq.sum sizes <> float iterations) then
+        failwith "Unexpected group size or WAL sync count."
     let allocatedPerOp = float (GC.GetTotalAllocatedBytes(true) - allocated) / float iterations
     Array.sortInPlace latencies
     let count, share =
@@ -82,7 +98,7 @@ let writes label count (db: IDatabase) (items: Table<int, Item>) key =
         Array.init workers worker |> Task.WhenAll :> Task
     measure label count run
 
-let run storage directory groupSize updates = task {
+let run storage directory groupSize updates subscribe = task {
     let schema = Schema()
     let items = schema.DefineSet("items", storage, 1, (fun row -> row.Id), Codec.int32, Codec.json<Item>)
     let index = schema.DefineIndex(items, "group", (fun row -> row.Group), Codec.int32)
@@ -100,6 +116,7 @@ let run storage directory groupSize updates = task {
             Db.openAsyncWithOptions options schema directory
     let populate () = task {
         use owned = db
+        use subscription = if subscribe then (db.SubscribeSystem() |> require) :> IDisposable else null
         let! seeded = owned.Transact(fun tx ->
             for i in 0..rows-1 do tx.Put(items, { Id = i; Group = i % groups; Count = 0 })
             Ok () : Result<unit, unit>)
@@ -144,37 +161,47 @@ let run storage directory groupSize updates = task {
         printfn "Recovery (snapshot + WAL + index rebuild), median of 5 opens: %.2f ms" (times |> Seq.sort |> Seq.item 2)
 }
 
-let benchmark metrics compareGroups =
-    use listener = if metrics then listen () else null
-    printfn "Metrics listener enabled = %b" metrics
+let benchmark metrics compareGroups diagnostics =
     printfn "Rows: %d   Groups: %d   Write workers: %d   Latency/mean wait/mean sync in ms" rows groups workers
     printfn "%-21s %7s %11s %10s %10s %10s %10s %12s %8s %8s" "Workload" "Count" "Ops/s" "p95" "p99" "Queue" "WAL sync" "Bytes/op" "Syncs" "Sync %"
-    let trial storage groupSize updates =
+    let trial storage groupSize updates enabled =
+        printfn "Diagnostics enabled = %b" enabled
+        use listener = if enabled then listen () else null
         let dir = Directory.CreateTempSubdirectory("squid-benchmark-")
         try
-            (run storage dir.FullName groupSize updates).GetAwaiter().GetResult()
+            (run storage dir.FullName groupSize updates enabled).GetAwaiter().GetResult()
+            (drain ()).GetAwaiter().GetResult()
         finally
             for file in dir.GetFiles() do file.Delete()
             dir.Delete()
-    if compareGroups then
+    if diagnostics then
+        printfn "Warmup"
+        trial Durable workers 1000 false
+        trial Durable workers 1000 true
+        for round in 1..3 do
+            printfn "Round %d, MaxGroupCommitSize = %d" round workers
+            for enabled in (if round % 2 = 1 then [false;true] else [true;false]) do
+                trial Durable workers 4000 enabled
+    elif compareGroups then
         for round in 1..3 do
             for size in (if round % 2 = 1 then [1; workers] else [workers; 1]) do
                 printfn "Round %d, MaxGroupCommitSize = %d" round size
-                trial Durable size 4000
+                trial Durable size 4000 metrics
     else
-        trial Memory 1 4000
-        trial Durable 1 200
+        trial Memory 1 4000 metrics
+        trial Durable 1 200 metrics
     0
 
 [<EntryPoint>]
 let main args =
     match args with
-    | [||] -> benchmark true false
-    | [| "--no-metrics" |] -> benchmark false false
-    | [| "--group-commit" |] -> benchmark true true
+    | [||] -> benchmark true false false
+    | [| "--no-metrics" |] -> benchmark false false false
+    | [| "--group-commit" |] -> benchmark true true false
+    | [| "--diagnostics" |] -> benchmark true false true
     | [| "--soak"; seconds |] when (match Int32.TryParse seconds with true, n -> n > 0 | _ -> false) ->
         (Soak.run (TimeSpan.FromSeconds(float seconds))).GetAwaiter().GetResult()
         0
     | _ ->
-        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --soak SECONDS]"
+        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --diagnostics | --soak SECONDS]"
         2

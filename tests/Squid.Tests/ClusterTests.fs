@@ -218,6 +218,7 @@ let ``partition after the read barrier leaves a proposal unknown and same-ID ret
     disconnect <- group.Cut
     let! lost = (group.Node first).ExecuteAsync(request, 1)
     equal (Error OutcomeUnknown) lost
+    equal 1L (group.Node first).LocalStatus.UnknownOutcomes
     disconnect <- ignore
     group.Heal()
     let! next = group.Leader()
@@ -294,6 +295,8 @@ let ``full queue and expired waits never invoke the command handler`` () = task 
         equal (Error QueueFull) overflow
         let! expired = pending
         equal (Error QueueTimeout) expired
+        equal 1L leader.LocalStatus.QueueRejections
+        equal 1L leader.LocalStatus.QueueTimeouts
         equal 0 leader.LocalStatus.PendingRequests
     finally resume.Set()
     let! completed = running

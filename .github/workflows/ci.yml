@@ -1,0 +1,57 @@
+name: Squid CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            config: Debug
+          - os: windows-latest
+            config: Release
+          - os: ubuntu-latest
+            config: Release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet --info
+      - run: dotnet restore squid.slnx
+      - run: dotnet build squid.slnx --no-restore -c ${{ matrix.config }} -m:1
+      - run: dotnet test squid.slnx --no-build -c ${{ matrix.config }} -m:1 --logger trx --results-directory TestResults
+      - name: Local Raft fault scenarios
+        if: matrix.config == 'Release'
+        run: dotnet tools/Squid.Drill/bin/Release/net10.0/Squid.Drill.dll --local
+      - name: Check the request journal
+        if: matrix.config == 'Release'
+        shell: pwsh
+        run: |
+          $journal = Get-ChildItem -LiteralPath .squid-drill -Filter '*.jsonl'
+          if (@($journal).Count -ne 1) { throw 'Expected one journal.' }
+          ./tools/Test-DrillJournal.ps1 -Path $journal.FullName
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.config }}
+          path: |
+            TestResults/*.trx
+            .squid-drill/*.jsonl
+          include-hidden-files: true
+          retention-days: 7

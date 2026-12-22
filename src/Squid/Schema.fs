@@ -391,6 +391,25 @@ type DatabaseOptions =
 [<RequireQualifiedAccess>]
 type DatabaseState = Running | Closing | Closed | Faulted of DbError
 
+[<RequireQualifiedAccess>]
+type DatabaseEvent =
+    | CheckpointFailed of automatic: bool * error: DbError
+    | Stopped of reason: DbError option
+
+/// Sequence starts at one per subscription. Refresh local state if events were dropped.
+type SystemEvent<'T> =
+    { Sequence: int64
+      OccurredAtUtc: DateTimeOffset
+      Missed: int64
+      Event: 'T }
+    member this.ResyncRequired = this.Missed > 0L
+
+type ISystemSubscription<'T> =
+    inherit IDisposable
+    /// One reader at a time. A stopped producer can be drained before Closed.
+    abstract ReadAsync: ?cancellationToken: Threading.CancellationToken -> Task<Result<SystemEvent<'T>,DbError>>
+    abstract TryRead: unit -> Result<SystemEvent<'T> option,DbError>
+
 type DurabilityStatus =
     { WalBytes: int64
       AppendedWalBytes: int64
@@ -436,6 +455,8 @@ type BackupReport =
 
 type IDatabase =
     inherit IAsyncDisposable
+    /// Live checkpoint failures and shutdown. Capacity defaults to 64.
+    abstract SubscribeSystem: ?capacity: int -> Result<ISystemSubscription<DatabaseEvent>,DbError>
     /// Live notifications only. Capacity counts commits, with the oldest dropped first.
     abstract Subscribe<'K,'R> : Table<'K,'R> * ?capacity: int -> Result<IChangeSubscription<'K,'R>,DbError>
     /// Local diagnostics, including the last published state after shutdown.

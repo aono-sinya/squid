@@ -5,6 +5,84 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Channels
 
+// Each reader has its own bounded queue. The publisher never runs a consumer
+// continuation. An ordered terminal event stays readable after Close.
+type internal SystemHub<'T>() =
+    let gate = obj()
+    let feeds = HashSet<Channel<int64 * DateTimeOffset * 'T>>()
+    let mutable closed = false
+    let mutable sequence = 0L
+
+    let publish event =
+        sequence <- sequence + 1L
+        if feeds.Count > 0 then
+            let item = sequence,DateTimeOffset.UtcNow,event
+            for feed in feeds do feed.Writer.TryWrite item |> ignore
+
+    member _.Publish event = lock gate (fun () -> if not closed then publish event)
+
+    member _.Close event =
+        lock gate (fun () ->
+            if not closed then
+                closed <- true
+                publish event
+                for feed in feeds do feed.Writer.TryComplete() |> ignore
+                feeds.Clear())
+
+    member _.Subscribe(capacity) =
+        let size = defaultArg capacity 64
+        match Session.CheckEntry() with
+        | Error e -> Error e
+        | Ok () when size < 1 -> Error (InvalidUsage "Subscription capacity must be positive.")
+        | Ok () ->
+            lock gate (fun () ->
+                if closed then Error Closed
+                else
+                    let settings = BoundedChannelOptions(size, FullMode = BoundedChannelFullMode.DropOldest,
+                                                         SingleWriter = true, AllowSynchronousContinuations = false)
+                    let feed = Channel.CreateBounded<int64 * DateTimeOffset * 'T>(settings)
+                    feeds.Add feed |> ignore
+                    let first = sequence
+                    let mutable last = first
+                    let mutable reading = 0
+                    let enter () =
+                        match Session.CheckEntry() with
+                        | Error e -> Error e
+                        | Ok () when Interlocked.CompareExchange(&reading, 1, 0) <> 0 -> Error Busy
+                        | Ok () -> Ok ()
+                    let convert (n,utc,event) =
+                        let missed = n - last - 1L
+                        last <- n
+                        { Sequence = n - first; OccurredAtUtc = utc; Missed = missed; Event = event }
+                    Ok { new ISystemSubscription<'T> with
+                            member _.Dispose() =
+                                lock gate (fun () ->
+                                    feeds.Remove feed |> ignore
+                                    feed.Writer.TryComplete() |> ignore)
+                                let mutable item = Unchecked.defaultof<_>
+                                while feed.Reader.TryRead(&item) do ()
+                            member _.TryRead() =
+                                match enter () with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    try
+                                        let mutable item = Unchecked.defaultof<_>
+                                        if feed.Reader.TryRead(&item) then Ok (Some (convert item))
+                                        elif feed.Reader.Completion.IsCompleted then Error Closed
+                                        else Ok None
+                                    finally Volatile.Write(&reading,0)
+                            member _.ReadAsync(token) = task {
+                                match enter () with
+                                | Error e -> return Error e
+                                | Ok () ->
+                                    try
+                                        try
+                                            let! item = feed.Reader.ReadAsync(defaultArg token CancellationToken.None)
+                                            return Ok (convert item)
+                                        with :? ChannelClosedException -> return Error Closed
+                                    finally Volatile.Write(&reading,0)
+                            } })
+
 // Only immutable storage bytes cross the writer boundary. None signals a Raft
 // snapshot replacement, for which individual row changes aren't available.
 type private EncodedChanges = (byte[] * byte[] option)[] option

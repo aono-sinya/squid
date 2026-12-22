@@ -169,6 +169,7 @@ let ``HTTP client routes authenticated operations and denies anonymous and read-
         let app = builder.Build()
         app.Urls.Add("http://127.0.0.1:0")
         let handle = Rpc.handle access group.Members group.Commands (group.Node i)
+        Rpc.mapHealth app access (group.Node i)
         app.MapPost("/rpc", Func<HttpContext, Rpc.Request, Task<IResult>>(handle)) |> ignore
         app
     use a = host 0
@@ -177,6 +178,19 @@ let ``HTTP client routes authenticated operations and denies anonymous and read-
     let apps = [|a; b; c|]
     for app in apps do do! app.StartAsync()
     use http = new HttpClient()
+    let! elected = group.Leader()
+    let probe index name auth expected = task {
+        use request = new HttpRequestMessage(HttpMethod.Get, Seq.exactlyOne apps[index].Urls + "/health/" + name)
+        if auth then request.Headers.Authorization <- Headers.AuthenticationHeaderValue("Bearer",readKey)
+        use! response = http.SendAsync request
+        equal expected (int response.StatusCode)
+    }
+    for path in ["live";"local";"ready"] do do! probe elected path false 401
+    let follower = (elected + 1) % 3
+    do! probe follower "live" true 200
+    do! probe follower "local" true 200
+    do! probe follower "ready" true 503
+    do! probe elected "ready" true 200
     let connect token =
         Rpc.client http token group.Members (fun i -> Seq.exactlyOne apps[i].Urls) Codec.int32 Codec.int32
     let reader, writer = connect readKey, connect writeKey

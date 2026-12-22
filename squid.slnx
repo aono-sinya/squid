@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/tools/">
+    <Project Path="tools/Squid.Drill/Squid.Drill.fsproj" />
+  </Folder>
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/Squid.Benchmarks/Squid.Benchmarks.fsproj" />
   </Folder>

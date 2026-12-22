@@ -95,6 +95,7 @@ let run i directory = task {
     let builder = WebApplication.CreateSlimBuilder()
     use app = builder.Build()
     app.Urls.Add(url i)
+    Rpc.mapHealth app access node
     app.MapPost("/rpc", Func<HttpContext, Rpc.Request, Task<IResult>>(Rpc.handle access members commands node)) |> ignore
     app.MapGet("/stock/{sku}", Func<HttpContext, string, Task<IResult>>(fun ctx sku ->
       access.Protect(ctx, "stock", false, fun () -> task {
