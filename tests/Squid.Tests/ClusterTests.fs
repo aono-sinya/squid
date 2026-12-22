@@ -14,6 +14,17 @@ open Squid.Cluster
 
 type private Node = ClusterNode<int, int>
 
+// A fixture runs up to five voters on one shared runner. Leave room for
+// synchronous disk flushes and multi-block transfers between heartbeats.
+let internal election = DotNext.Net.Cluster.Consensus.Raft.ElectionTimeout(LowerValue = 1200, UpperValue = 2000)
+let private timing = Some (election, TimeSpan.FromSeconds 1.)
+
+let internal startReplica options schema commands =
+    Cluster.startWithTiming timing None options schema commands
+
+let internal startJoiningReplica options schema commands current =
+    Cluster.startWithTiming timing (Some current) options schema commands
+
 let internal endpoints () =
     let listeners = Array.init 3 (fun _ -> new TcpListener(IPAddress.Loopback, 0))
     try
@@ -79,7 +90,6 @@ type private Link(target: IPEndPoint) =
     }
 
 type internal Group(?proxy: bool, ?configure: NodeOptions -> NodeOptions, ?addresses: IPEndPoint[],
-                   ?timing: DotNext.Net.Cluster.Consensus.Raft.ElectionTimeout * TimeSpan,
                    ?reply: Codec<int>, ?onCommand: unit -> unit) =
     let dir = Directory.CreateTempSubdirectory("squid-raft-")
     let hosts = defaultArg addresses (endpoints ())
@@ -103,7 +113,7 @@ type internal Group(?proxy: bool, ?configure: NodeOptions -> NodeOptions, ?addre
         let options = Cluster.options clusterId (Path.Combine(dir.FullName, string i)) hosts[i] (List.ofArray members)
         let transport = DotNext.Net.Cluster.Consensus.Raft.RaftCluster.TcpConfiguration(hosts[i], PublicEndPoint = members[i])
         let configured = (defaultArg configure id) { options with SnapshotEvery = 3; Transport = transport }
-        let! node = Cluster.startWithTiming timing None configured schema commands
+        let! node = startReplica configured schema commands
         nodes[i] <- Some node
     }
 

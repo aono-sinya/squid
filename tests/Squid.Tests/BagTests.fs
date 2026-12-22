@@ -344,7 +344,7 @@ let ``replicated savepoints and counter updates survive replay restart and reque
     let peers = ClusterTests.endpoints () |> List.ofArray
     let start i =
         let options = Cluster.options id (work.Path (string i)) peers[i] peers
-        Cluster.startAsync { options with SnapshotEvery = 2 } schema commands
+        ClusterTests.startReplica { options with SnapshotEvery = 2 } schema commands
     let request = Guid.NewGuid()
     do! ClusterTests.withReplicas start (fun node _ -> task {
         let! first = node.ExecuteAsync(request,1)

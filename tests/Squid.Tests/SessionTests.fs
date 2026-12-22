@@ -132,11 +132,7 @@ let ``large receipt snapshots preserve only the unacknowledged suffix after rest
         { Codec.int32 with
             Encode = fun n -> Array.append (Codec.int32.Encode n) (Array.zeroCreate 65536)
             Decode = fun bytes -> Codec.int32.Decode bytes[0..3] }
-    // Each receipt crosses a TCP block boundary. Allow the peers to exchange
-    // multiple blocks and persist a snapshot on slower runners before an election.
-    let election = DotNext.Net.Cluster.Consensus.Raft.ElectionTimeout(LowerValue = 1200, UpperValue = 2000)
-    use group = new Group(reply = padded, timing = (election, TimeSpan.FromSeconds 1.),
-                          configure = (fun options -> { options with SnapshotEvery = 2 }))
+    use group = new Group(reply = padded, configure = (fun options -> { options with SnapshotEvery = 2 }))
     do! group.StartAll()
     let! first = group.Leader()
     let node = group.Node first
@@ -250,7 +246,7 @@ let ``mutual TLS refuses unapproved peer and rolling renewal permits rejoin`` ()
     do! (group.Node leader).ExecuteAsync(Guid.NewGuid(), 1) |> expect (Ok 2)
     certs[2] <- untrusted
     do! group.Start 2
-    do! Task.Delay 800
+    do! Task.Delay (2 * election.UpperValue)
     Assert.True((group.Node 2).AppliedRequestCount < 2)
     do! group.Stop 2
     certs[2] <- renewed

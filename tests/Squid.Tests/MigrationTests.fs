@@ -257,7 +257,7 @@ let ``migration keeps legacy and session deduplication while converting replies 
     let members = ClusterTests.endpoints () |> List.ofArray
     let clusterId, path = Guid.NewGuid(), dir.Path "cluster"
     let! _ = Cluster.restoreAsync clusterId members target next output path
-    let start i = Cluster.startAsync (Cluster.options clusterId (Path.Combine(path,string i)) members[i] members) target next
+    let start i = ClusterTests.startReplica (Cluster.options clusterId (Path.Combine(path,string i)) members[i] members) target next
     use! a = start 0
     use! b = start 1
     use! c = start 2

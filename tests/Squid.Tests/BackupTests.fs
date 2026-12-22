@@ -177,7 +177,7 @@ let ``process exit during export leaves the source usable and never publishes a 
 let private replicas id members directory (items: Inventory) action = task {
     let start i =
         let options = Cluster.options id (Path.Combine(directory, string i)) (List.item i members) members
-        Cluster.startAsync { options with SnapshotEvery = 3 } items.Schema items.Commands
+        ClusterTests.startReplica { options with SnapshotEvery = 3 } items.Schema items.Commands
     use! a = start 0
     use! b = start 1
     use! c = start 2

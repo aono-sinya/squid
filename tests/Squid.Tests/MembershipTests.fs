@@ -54,18 +54,18 @@ type private Group() =
         { options with SnapshotEvery = 3; Timeout = TimeSpan.FromSeconds 5. }
     member _.Node i = nodes[i].Value
     member this.Start i = task {
-        let! node = Cluster.startAsync (this.Options i) schema commands
+        let! node = ClusterTests.startReplica (this.Options i) schema commands
         nodes[i] <- Some node
     }
     member this.RestartWith i members = task {
-        let! node = Cluster.startAsync { this.Options i with Members = members } schema commands
+        let! node = ClusterTests.startReplica { this.Options i with Members = members } schema commands
         nodes[i] <- Some node
     }
     member this.StartAll ids = task {
         for i in ids do do! this.Start i
     }
     member this.Join i current = task {
-        let! node = Cluster.startJoiningAsync (this.Options i) schema commands current
+        let! node = ClusterTests.startJoiningReplica (this.Options i) schema commands current
         nodes[i] <- Some node
         return! get (node.GetMemberProgressAsync())
     }
@@ -157,7 +157,7 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     equal (Some 7) read
     // Reconnect the old disk with the original membership, then force another election.
     do! g.Start old
-    do! Task.Delay 650
+    do! Task.Delay (2 * ClusterTests.election.UpperValue)
     let! id,live,after = g.Leader()
     Assert.NotEqual(old,id)
     equal final.Members after.Members
@@ -380,7 +380,7 @@ let ``restore initializes five durable voters and a five-address client can rout
     let! _ = Cluster.restoreAsync g.Id all g.Schema g.Commands (path "backup") (path "replicas")
     let start i =
         let dir = Path.Combine(path "replicas",string i)
-        Cluster.startAsync { g.Options i with Directory = dir; Members = all } g.Schema g.Commands
+        ClusterTests.startReplica { g.Options i with Directory = dir; Members = all } g.Schema g.Commands
     use! a = start 0
     use! b = start 1
     use! c = start 2

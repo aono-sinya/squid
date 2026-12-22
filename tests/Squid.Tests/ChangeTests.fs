@@ -302,7 +302,7 @@ let ``replicas publish only applied updates and redeliver stable events after re
     let members = ClusterTests.endpoints () |> List.ofArray
     let start i =
         let options = Cluster.options id (dir.Path (string i)) members[i] members
-        Cluster.startAsync options schema commands
+        ClusterTests.startReplica options schema commands
     let run action = ClusterTests.withReplicas start action
     let put n = { Value = n; Ack = Guid.Empty; Number = 0L }
     let ack number eventId = { Value = 0; Ack = eventId; Number = number }

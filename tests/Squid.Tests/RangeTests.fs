@@ -287,7 +287,7 @@ let ``Raft checks uniqueness before proposal and applies swaps atomically across
         let members = ClusterTests.endpoints () |> List.ofArray
         let start i =
             let options = Cluster.options id (Path.Combine(directory.FullName, string i)) members[i] members
-            Cluster.startAsync options schema commands
+            ClusterTests.startReplica options schema commands
         use! a = start 0
         use! b = start 1
         use! c = start 2
