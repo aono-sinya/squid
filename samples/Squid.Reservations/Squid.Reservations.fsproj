@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Squid.Cluster/Squid.Cluster.fsproj" />
+    <Compile Include="Rpc.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

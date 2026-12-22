@@ -1,0 +1,6 @@
+**/bin/
+**/obj/
+.idea/
+TestResults/
+.squid-sample/
+.squid-cluster/

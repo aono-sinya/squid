@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Squid.Benchmarks/Squid.Benchmarks.fsproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Squid.Reservations/Squid.Reservations.fsproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Squid.Cluster/Squid.Cluster.fsproj" />
+    <Project Path="src/Squid/Squid.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Squid.Tests/Squid.Tests.fsproj" />
+  </Folder>
+</Solution>

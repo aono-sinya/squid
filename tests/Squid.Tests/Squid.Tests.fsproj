@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateProgramFile>false</GenerateProgramFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="DatabaseTests.fs" />
+    <Compile Include="PersistenceTests.fs" />
+    <Compile Include="GroupCommitTests.fs" />
+    <Compile Include="OperationsTests.fs" />
+    <Compile Include="IndexTests.fs" />
+    <Compile Include="ClusterTests.fs" />
+    <Compile Include="SessionTests.fs" />
+    <Compile Include="BackupTests.fs" />
+    <Compile Include="MigrationTests.fs" />
+    <Compile Include="RangeTests.fs" />
+    <Compile Include="ChangeTests.fs" />
+    <Compile Include="BagTests.fs" />
+    <Compile Include="MembershipTests.fs" />
+    <Content Include="Fixtures/**/*" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Squid/Squid.fsproj" />
+    <ProjectReference Include="../../src/Squid.Cluster/Squid.Cluster.fsproj" />
+    <ProjectReference Include="../../samples/Squid.Reservations/Squid.Reservations.fsproj" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

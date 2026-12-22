@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Schema.fs" />
+    <Compile Include="State.fs" />
+    <Compile Include="Transaction.fs" />
+    <Compile Include="Changes.fs" />
+    <Compile Include="Outbox.fs" />
+    <Compile Include="Cursor.fs" />
+    <Compile Include="Metrics.fs" />
+    <Compile Include="Wal.fs" />
+    <Compile Include="Checkpoint.fs" />
+    <Compile Include="Backup.fs" />
+    <Compile Include="Recovery.fs" />
+    <Compile Include="Database.fs" />
+    <Compile Include="Migration.fs" />
+    <InternalsVisibleTo Include="Squid.Tests" />
+    <InternalsVisibleTo Include="Squid.Cluster" />
+  </ItemGroup>
+</Project>
