@@ -781,7 +781,8 @@ module Cluster =
                     Wal.writeSynced meta [| Membership.metadata identity digest endpoint |]
                 saved.Info))
 
-    let private start (joining: ClusterMembership option) (options: NodeOptions) (schema: Schema) (commands: Commands<'C, 'R>) = task {
+    let internal startWithTiming (timing: (ElectionTimeout * TimeSpan) option) (joining: ClusterMembership option)
+                                 (options: NodeOptions) (schema: Schema) (commands: Commands<'C, 'R>) = task {
         CursorPool.Validate options.Cursors
         Membership.validate options.Members
         let members = options.Members |> List.sortBy string
@@ -860,7 +861,12 @@ module Cluster =
             let wal = new WriteAheadLog(settings, machine)
             resources <- wal :: resources
             wal.ConfigurationStorage <- storage
-            let raft = new RaftCluster(options.Transport, ColdStart = false, AuditTrail = wal, ConfigurationStorage = storage)
+            let raft =
+                match timing with
+                | None -> new RaftCluster(options.Transport, ColdStart = false, AuditTrail = wal, ConfigurationStorage = storage)
+                | Some (election, requestTimeout) ->
+                    new RaftCluster(options.Transport, ColdStart = false, AuditTrail = wal, ConfigurationStorage = storage,
+                                    ElectionTimeoutBoundaries = election, RequestTimeout = requestTimeout)
             resources <- raft :: resources
             do! raft.StartAsync(CancellationToken.None)
             return new ClusterNode<_, _>(options, commands, owner, tables, identity, storage, databaseId, raft, wal, machine, lease)
@@ -873,7 +879,7 @@ module Cluster =
             return Unchecked.defaultof<_>
     }
 
-    let startAsync options schema commands = start None options schema commands
+    let startAsync options schema commands = startWithTiming None None options schema commands
 
     /// Start a non-voting receiver in a fresh directory. It must be admitted by the leader.
-    let startJoiningAsync options schema commands current = start (Some current) options schema commands
+    let startJoiningAsync options schema commands current = startWithTiming None (Some current) options schema commands

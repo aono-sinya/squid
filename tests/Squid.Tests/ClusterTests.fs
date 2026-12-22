@@ -79,6 +79,7 @@ type private Link(target: IPEndPoint) =
     }
 
 type internal Group(?proxy: bool, ?configure: NodeOptions -> NodeOptions, ?addresses: IPEndPoint[],
+                   ?timing: DotNext.Net.Cluster.Consensus.Raft.ElectionTimeout * TimeSpan,
                    ?reply: Codec<int>, ?onCommand: unit -> unit) =
     let dir = Directory.CreateTempSubdirectory("squid-raft-")
     let hosts = defaultArg addresses (endpoints ())
@@ -102,7 +103,7 @@ type internal Group(?proxy: bool, ?configure: NodeOptions -> NodeOptions, ?addre
         let options = Cluster.options clusterId (Path.Combine(dir.FullName, string i)) hosts[i] (List.ofArray members)
         let transport = DotNext.Net.Cluster.Consensus.Raft.RaftCluster.TcpConfiguration(hosts[i], PublicEndPoint = members[i])
         let configured = (defaultArg configure id) { options with SnapshotEvery = 3; Transport = transport }
-        let! node = Cluster.startAsync configured schema commands
+        let! node = Cluster.startWithTiming timing None configured schema commands
         nodes[i] <- Some node
     }
 

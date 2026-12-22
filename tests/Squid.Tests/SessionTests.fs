@@ -132,14 +132,24 @@ let ``large receipt snapshots preserve only the unacknowledged suffix after rest
         { Codec.int32 with
             Encode = fun n -> Array.append (Codec.int32.Encode n) (Array.zeroCreate 65536)
             Decode = fun bytes -> Codec.int32.Decode bytes[0..3] }
-    use group = new Group(reply = padded, configure = (fun options -> { options with SnapshotEvery = 2 }))
+    // Each receipt crosses a TCP block boundary. Allow the peers to exchange
+    // multiple blocks and persist a snapshot on slower runners before an election.
+    let election = DotNext.Net.Cluster.Consensus.Raft.ElectionTimeout(LowerValue = 1200, UpperValue = 2000)
+    use group = new Group(reply = padded, timing = (election, TimeSpan.FromSeconds 1.),
+                          configure = (fun options -> { options with SnapshotEvery = 2 }))
     do! group.StartAll()
     let! first = group.Leader()
     let node = group.Node first
     let id = Guid.NewGuid()
     let key n = { SessionId = id; Sequence = int64 n }
     do! node.OpenSessionAsync id |> expect (Ok ())
-    for n in 1..6 do do! node.ExecuteSessionAsync(key n, 1) |> expect (Ok n)
+    for n in 1..6 do
+        let timer = System.Diagnostics.Stopwatch.StartNew()
+        let! result = node.ExecuteSessionAsync(key n, 1)
+        if result <> Ok n then
+            let status = node.LocalStatus
+            failwithf "Expected Ok %d, got %A after %O (role %A, committed %d, applied %d)"
+                n result timer.Elapsed status.Role status.CommittedIndex status.AppliedIndex
     do! node.AcknowledgeAsync(id, 4L) |> expect (Ok ())
     do! node.AcknowledgeAsync(id, 2L) |> expect (Ok ())
     for i in 0..2 do do! group.Stop i
