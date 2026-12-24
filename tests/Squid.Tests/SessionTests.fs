@@ -176,6 +176,7 @@ let ``HTTP client routes authenticated operations and denies anonymous and read-
         app.Urls.Add("http://127.0.0.1:0")
         let handle = Rpc.handle access group.Members group.Commands (group.Node i)
         Rpc.mapHealth app access (group.Node i)
+        Rpc.mapMembership app access (group.Node i)
         app.MapPost("/rpc", Func<HttpContext, Rpc.Request, Task<IResult>>(handle)) |> ignore
         app
     use a = host 0
@@ -200,6 +201,17 @@ let ``HTTP client routes authenticated operations and denies anonymous and read-
     let connect token =
         Rpc.client http token group.Members (fun i -> Seq.exactlyOne apps[i].Urls) Codec.int32 Codec.int32
     let reader, writer = connect readKey, connect writeKey
+    let! membership = (group.Node elected).GetMembershipAsync()
+    let current = match membership with Ok config -> config | Error e -> failwithf "%A" e
+    let routes =
+        group.Members |> List.mapi (fun i raft ->
+            { Raft = raft; Api = IPEndPoint(IPAddress.Loopback, Uri(Seq.exactlyOne apps[i].Urls).Port) })
+    let dynamic token = Rpc.dynamicClient token current routes Codec.int32 Codec.int32
+    do! (dynamic "unknown").RefreshMembershipAsync() |> expect (Error AccessDenied)
+    let routed = dynamic readKey
+    do! routed.RefreshMembershipAsync() |> expect (Ok current)
+    do! routed.FindLeaderAsync() |> expect (Ok group.Members[elected])
+    do! routed.ExecuteAsync(Guid.NewGuid(), 9) |> expect (Error AccessDenied)
     let id = Guid.NewGuid()
     let key = { SessionId = id; Sequence = 1L }
     do! (connect "unknown").FindLeaderAsync() |> expect (Error AccessDenied)

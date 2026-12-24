@@ -114,6 +114,24 @@ let reconcile schema commands backup journal = task {
 
 ## 中断時の扱い
 
+`Cluster.restoreWithOptionsAsync newId members schema commands backup target options` に `RestoreOptions` を渡すと、確認・復元中にキャンセルを要求できます。`Cluster.restoreAsync` は既定設定で同じ処理を行います。
+
+```fsharp
+open System
+open System.Threading
+open Squid.Cluster
+
+let restoreWithProgress newId members schema commands backup target (token: CancellationToken) =
+    let options =
+        { RestoreOptions.Default with
+            CancellationToken = token
+            ReplicasWritten = Some { new IProgress<int> with
+                                         member _.Report n = printfn "作業領域に%d台分を書き込みました" n } }
+    Cluster.restoreWithOptionsAsync newId members schema commands backup target options
+```
+
+進捗は作業領域に書き込んだ台数です。最終台の通知でもまだ公開前です。キャンセルはバックアップ検証中、各台の処理開始時、シードのブロック書き込み時、公開直前などに確認します。同期I/Oの完了を待つ場合があります。正常完了を確認してからノードを起動します。[復旧訓練](recovery.md)は子プロセス終了による中断と、新しい保存先への再試行を実演します。
+
 出力先と復元先はいずれも未作成または空の専用ディレクトリに限ります。既存の空ディレクトリは公開時に置き換わります。処理中は同じ親の `.squid-staging-*` に書き、完了時に名前を変更します。強制終了時に残った作業ディレクトリは復元に使わず、処理が終了済みであることを確認してから片付けます。元DBへの上書き復元、バックアップ取得後の差分の自動取り込み、任意時点への復元は対象外です。
 
 [バックアップ試験](../tests/Squid.Tests/BackupTests.fs)では並行更新、強制終了、破損、再送前の照合、3ノードの再起動を検証しています。

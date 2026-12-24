@@ -22,7 +22,7 @@ $journal = Get-ChildItem -LiteralPath .squid-drill -Filter '*.jsonl' |
 ./tools/Test-DrillJournal.ps1 -Path $journal.FullName | ConvertTo-Json
 ```
 
-[GitHub Actions](../.github/workflows/ci.yml) は push、pull request、手動実行でWindowsのDebugとRelease、UbuntuのReleaseを検証します。両OSのReleaseで `--local` と記録検査を実行します。TRXとJSONLの保存期間は7日です。通常のCIは試験用ホストへの接続やリポジトリのシークレットを必要としません。
+[GitHub Actions](../.github/workflows/ci.yml) は push、pull request、手動実行でWindowsのDebugとRelease、UbuntuのReleaseを検証します。両OSのReleaseで `--local --backup`、記録検査、`--reconcile`、[復旧訓練](recovery.md)を実行する設定です。TRX、障害試験のJSONL、復旧報告書の保存期間は7日です。バックアップや復元したDBはアップロードしません。通常のCIは試験用ホストへの接続やリポジトリのシークレットを必要としません。
 
 ## 2. 実行する試験
 

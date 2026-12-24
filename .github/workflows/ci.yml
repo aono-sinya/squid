@@ -36,9 +36,19 @@ jobs:
       - run: dotnet restore squid.slnx
       - run: dotnet build squid.slnx --no-restore -c ${{ matrix.config }} -m:1
       - run: dotnet test squid.slnx --no-build -c ${{ matrix.config }} -m:1 --logger trx --results-directory TestResults
+      - name: Check capacity measurements and recovery
+        if: matrix.config == 'Release'
+        shell: pwsh
+        run: |
+          $results = ./tools/Measure-Capacity.ps1 -Path docs/capacity-windows.csv
+          if (@($results).Count -ne 50) { throw 'Incomplete capacity report.' }
+          $bench = 'benchmarks/Squid.Benchmarks/bin/Release/net10.0/Squid.Benchmarks.dll'
+          dotnet $bench --capacity-case mixed local 500
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet $bench --capacity-case base session3 500
       - name: Local Raft fault scenarios
         if: matrix.config == 'Release'
-        run: dotnet tools/Squid.Drill/bin/Release/net10.0/Squid.Drill.dll --local
+        run: dotnet tools/Squid.Drill/bin/Release/net10.0/Squid.Drill.dll --local --backup
       - name: Check the request journal
         if: matrix.config == 'Release'
         shell: pwsh
@@ -46,6 +56,11 @@ jobs:
           $journal = Get-ChildItem -LiteralPath .squid-drill -Filter '*.jsonl'
           if (@($journal).Count -ne 1) { throw 'Expected one journal.' }
           ./tools/Test-DrillJournal.ps1 -Path $journal.FullName
+          $backup = [IO.Path]::ChangeExtension($journal.FullName, '.backup')
+          dotnet tools/Squid.Drill/bin/Release/net10.0/Squid.Drill.dll --reconcile $journal.FullName $backup
+      - name: Restore and reconcile a migrated backup
+        if: matrix.config == 'Release'
+        run: dotnet tools/Squid.Drill/bin/Release/net10.0/Squid.Drill.dll --recovery
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -53,5 +68,6 @@ jobs:
           path: |
             TestResults/*.trx
             .squid-drill/*.jsonl
+            .squid-drill/recovery-*/report.json
           include-hidden-files: true
           retention-days: 7

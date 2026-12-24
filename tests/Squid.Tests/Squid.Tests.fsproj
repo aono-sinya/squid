@@ -15,6 +15,7 @@
     <Compile Include="IndexTests.fs" />
     <Compile Include="ClusterTests.fs" />
     <Compile Include="SessionTests.fs" />
+    <Compile Include="ClientRoutingTests.fs" />
     <Compile Include="BackupTests.fs" />
     <Compile Include="MigrationTests.fs" />
     <Compile Include="RangeTests.fs" />

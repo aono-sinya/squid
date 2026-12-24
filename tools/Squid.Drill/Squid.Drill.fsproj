@@ -7,6 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="../../samples/Squid.Reservations/Squid.Reservations.fsproj" />
     <Compile Include="Protocol.fs" />
+    <Compile Include="RecoveryJournal.fs" />
+    <Compile Include="Recovery.fs" />
     <Compile Include="Worker.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

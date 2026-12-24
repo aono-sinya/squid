@@ -45,7 +45,9 @@ let first (client: ClusterClient<int,int>) id (save: SessionRequest -> Result<in
 
 `ClusterClient(members, commandCodec, send)` に、3〜5台のRaftアドレスとコマンドのコーデック、アプリケーションの通信関数を渡します。`send` はメンバー、`ClientRequest`、キャンセルトークンを受け、`Task<Result<ClientResponse<_>, ClusterError>>` を返します。各ノードで認証・権限確認後に `node.DispatchAsync` を呼びます。実装例は [HTTP通信](../samples/Squid.Reservations/Rpc.fs)と[統合試験](../tests/Squid.Tests/SessionTests.fs)にあります。
 
-`FindLeaderAsync()` は過半数の確認まで行います。個々の操作も自動で探索し、前回の成功先を優先します。リーダー候補は設定したアドレス一覧から選びます。[構成変更](membership.md)後は新しい一覧でクライアントを作り直します。全試行の既定期限は10秒、1試行の上限は全体の期限をアドレス数で割った時間、待機間隔は50ミリ秒です。`timeout` と `retryDelay` で変更できます。コマンドは初回の符号化結果を保持し、同じIDと内容でだけ再試行します。
+`FindLeaderAsync()` は過半数の確認まで行います。個々の操作も自動で探索し、前回の成功先を優先します。リーダー候補は設定したアドレス一覧から選びます。固定版では[構成変更](membership.md)後に新しい一覧でクライアントを作り直します。固定版の全試行の既定期限は10秒、1試行の上限は全体の期限をアドレス数で割った時間、待機間隔は50ミリ秒です。`timeout` と `retryDelay` で変更できます。コマンドは初回の符号化結果を保持し、同じIDと内容でだけ再試行します。
+
+[動的更新](client-routing.md)では初期構成、Raftアドレスと業務APIの許可一覧、認証済みの取得処理を渡します。`RefreshMembershipAsync()` と再試行中の自動取得に対応し、応答消失時も元のセッション連番と入力を維持します。
 
 - 接続断、役割変更、過半数喪失、待機上限、待機期限切れ、結果不明は期限内に再試行します。認証・権限拒否、業務上の拒否、内容不一致は再試行しません。
 - `DeadlineExceeded` は期限切れです。書き込みが届いた可能性を排除できない場合は `OutcomeUnknown` を返します。タイムアウト時も実行中の同期処理が後から完了し得ます。必ず元のキーで照会・再試行してください。

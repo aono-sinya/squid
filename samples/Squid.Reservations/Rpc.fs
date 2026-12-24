@@ -17,6 +17,7 @@ open Squid.Cluster
 
 type Request = { Operation: string; Id: Guid; Sequence: int64; Payload: byte[] }
 type Response = { Code: string; Payload: byte[]; Hint: int; Reason: string }
+type MembershipResponse = { DatabaseId: string; Version: int64; Position: int64; Members: string[] }
 
 /// Application credentials are intentionally independent of the Raft peer certificates.
 type Access(reader: string, writer: string) =
@@ -59,6 +60,19 @@ let mapHealth (app: WebApplication) (access: Access) (node: ClusterNode<'C,'R>) 
         let! ready = node.CheckReadinessAsync()
         return if Result.isOk ready then Results.Ok() else Results.StatusCode 503
     })
+
+/// Only the leader can return the committed membership. API addresses are never supplied by peers.
+let mapMembership (app: WebApplication) (access: Access) (node: ClusterNode<'C,'R>) =
+    app.MapGet("/membership", Func<HttpContext,Task<IResult>>(fun context ->
+        context.Response.Headers.CacheControl <- "no-store"
+        access.Protect(context, "membership", false, fun () -> task {
+            let! result = node.GetMembershipAsync()
+            match result with
+            | Error _ -> return Results.StatusCode 503
+            | Ok config ->
+                return Results.Json({ DatabaseId = config.DatabaseId; Version = config.Version
+                                      Position = config.Position; Members = config.Members |> List.map string |> List.toArray })
+        }))) |> ignore
 
 let private status code = { Code = code; Payload = [||]; Hint = -1; Reason = "" }
 
@@ -161,23 +175,70 @@ let private unpack (members: IPEndPoint list) (codec: Codec<'R>) (response: Resp
     | "local_error" -> Error (LocalError (InvalidUsage "Server rejected operation"))
     | _ -> Error OutcomeUnknown
 
-let client (http: HttpClient) token members (url: int -> string) command reply =
-    let send ep call (ct: CancellationToken) = task {
-        let target = Uri(url (List.findIndex ((=) ep) members) + "/rpc")
-        if target.Scheme <> "https" && not (target.Scheme = "http" && target.IsLoopback) then
-            invalidArg "url" "Use HTTPS outside loopback."
-        use request = new HttpRequestMessage(HttpMethod.Post, target)
+let private post (http: HttpClient) token members command reply (target: Uri) call (ct: CancellationToken) = task {
+    if target.Scheme <> "https" && not (target.Scheme = "http" && target.IsLoopback) then
+        invalidArg "url" "Use HTTPS outside loopback."
+    use request = new HttpRequestMessage(HttpMethod.Post, target)
+    request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
+    request.Content <- JsonContent.Create(pack command call)
+    use! response = http.SendAsync(request, ct)
+    match int response.StatusCode with
+    | 401 | 403 -> return Error AccessDenied
+    | 400 -> return Error (LocalError (InvalidUsage "Malformed request"))
+    | 200 ->
+        try
+            let! body = response.Content.ReadFromJsonAsync<Response>(ct)
+            return unpack members reply body
+        with :? JsonException -> return Error OutcomeUnknown
+    | _ -> return Error OutcomeUnknown
+}
+
+let client http token members (url: int -> string) command reply =
+    let send ep = post http token members command reply (Uri(url (List.findIndex ((=) ep) members) + "/rpc"))
+    ClusterClient(members, command, send)
+
+// A redirect would bypass the application's approved address mapping.
+let private direct = new HttpClient(new SocketsHttpHandler(AllowAutoRedirect = false, UseCookies = false, UseProxy = false))
+
+let private api (route: ClientEndpoint) path =
+    let scheme = if IPAddress.IsLoopback route.Api.Address then "http" else "https"
+    UriBuilder(scheme, route.Api.Address.ToString(), route.Api.Port, path).Uri
+
+let private readMembership token route (ct: CancellationToken) = task {
+    try
+        use request = new HttpRequestMessage(HttpMethod.Get, api route "/membership")
         request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
-        request.Content <- JsonContent.Create(pack command call)
-        use! response = http.SendAsync(request, ct)
+        use! response = direct.SendAsync(request, ct)
         match int response.StatusCode with
         | 401 | 403 -> return Error AccessDenied
-        | 400 -> return Error (LocalError (InvalidUsage "Malformed request"))
         | 200 ->
-            try
-                let! body = response.Content.ReadFromJsonAsync<Response>(ct)
-                return unpack members reply body
-            with :? JsonException -> return Error OutcomeUnknown
-        | _ -> return Error OutcomeUnknown
+            let! dto = response.Content.ReadFromJsonAsync<MembershipResponse>(ct)
+            if isNull (box dto) || isNull dto.Members || dto.Members.Length < 3 || dto.Members.Length > 5 then
+                return Error (LocalError (InvalidUsage "Malformed membership response."))
+            else
+                return Ok ({ DatabaseId = dto.DatabaseId; Version = dto.Version; Position = dto.Position
+                             Members = dto.Members |> Array.map IPEndPoint.Parse |> Array.toList } : ClusterMembership)
+        | _ -> return Error NoQuorum
+    with
+    | :? HttpRequestException | :? OperationCanceledException -> return Error NoQuorum
+    | :? JsonException | :? FormatException | :? ArgumentException ->
+        return Error (LocalError (InvalidUsage "Malformed membership response."))
+}
+
+let dynamicClient token initial allowed command reply =
+    let fetch routes (ct: CancellationToken) = task {
+        use probes = CancellationTokenSource.CreateLinkedTokenSource(ct)
+        let pending = ResizeArray(routes |> List.map (fun route -> readMembership token route probes.Token))
+        let mutable result = Error NoQuorum
+        while pending.Count > 0 && result = Error NoQuorum do
+            let! completed = Task.WhenAny(pending)
+            pending.Remove completed |> ignore
+            let! response = completed
+            result <- response
+        probes.Cancel()
+        return result
     }
-    ClusterClient(members, command, send)
+    // Numeric hints from the fixed protocol depend on the original member order.
+    // Ignore them when the cluster can change; rotate over validated routes instead.
+    let send route = post direct token [] command reply (api route "/rpc")
+    ClusterClient(initial, allowed, command, send, fetch)

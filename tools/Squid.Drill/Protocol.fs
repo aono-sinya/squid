@@ -58,3 +58,5 @@ let sku = "drill"
 let quantity = 1
 let initial = 10
 let renewedSlot = 2
+
+let localBackupPath (run: Guid) = IO.Path.GetFullPath(IO.Path.Combine(".squid-drill", string run + ".backup"))

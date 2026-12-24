@@ -56,8 +56,18 @@ let run root = task {
         let old = (index + 1) % 3
         let other = (index + 2) % 3
         let request = Guid.NewGuid()
-        let! value = require (leader.ExecuteAsync(request,7))
         let! current = require (leader.GetMembershipAsync())
+        // Model the application API with an in-process dispatcher. Only the
+        // four preapproved API ports map to local node instances.
+        let allowed =
+            addresses |> Array.mapi (fun i raft ->
+                { Raft = raft; Api = IPEndPoint(IPAddress.Loopback,18400+i) }) |> Array.toList
+        let send route call _ =
+            nodes[route.Api.Port - 18400].DispatchAsync call
+        let fetch _ (ct: CancellationToken) =
+            leader.GetMembershipAsync().WaitAsync(ct)
+        let client = ClusterClient(current, allowed, Codec.int32, send, fetch)
+        let! value = require (client.ExecuteAsync(request,7))
         printfn "Starting voters %A" current.Members
         do! (nodes[old] :> IAsyncDisposable).DisposeAsync()
 
@@ -65,16 +75,19 @@ let run root = task {
         nodes.Add receiver
         let! candidate = require (receiver.GetMemberProgressAsync())
         let! expanded = require (leader.AddMemberAsync(current,candidate))
-        printfn "After adding one voter %A" expanded.Members
+        let! four = require (client.RefreshMembershipAsync())
+        if four.Members <> expanded.Members then failwith "Client missed the new voter"
+        printfn "After adding one voter %A" four.Members
 
         let! existing = require (nodes[other].WaitForCatchUpAsync expanded)
         let! added = require (receiver.WaitForCatchUpAsync expanded)
         let! final = require (leader.RemoveMemberAsync(expanded,addresses[old],[existing;added]))
         let! _ = require (receiver.WaitForCatchUpAsync final)
-        let! retry = require (leader.ExecuteAsync(request,7))
-        if retry <> value || final.Members.Length <> 3 || List.contains addresses[old] final.Members then
+        let! three = require (client.RefreshMembershipAsync())
+        let! retry = require (client.ExecuteAsync(request,7))
+        if retry <> value || three.Members <> final.Members || three.Members.Length <> 3 || List.contains addresses[old] three.Members then
             failwith "Unexpected state after replacement"
-        printfn "Replaced one voter %A. Retried result %d" final.Members retry
+        printfn "Replaced one voter %A. Retried result %d" three.Members retry
     finally
         for node in nodes do (node :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
 }

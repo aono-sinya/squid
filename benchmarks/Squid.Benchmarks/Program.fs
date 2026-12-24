@@ -199,9 +199,10 @@ let main args =
     | [| "--no-metrics" |] -> benchmark false false false
     | [| "--group-commit" |] -> benchmark true true false
     | [| "--diagnostics" |] -> benchmark true false true
+    | _ when args[0] = "--capacity" || args[0] = "--capacity-case" -> Capacity.command args
     | [| "--soak"; seconds |] when (match Int32.TryParse seconds with true, n -> n > 0 | _ -> false) ->
         (Soak.run (TimeSpan.FromSeconds(float seconds))).GetAwaiter().GetResult()
         0
     | _ ->
-        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --diagnostics | --soak SECONDS]"
+        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --diagnostics | --soak SECONDS | --capacity NEW.csv [OPERATIONS ROUNDS] | --capacity-case PROFILE MODE OPERATIONS]"
         2

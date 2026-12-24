@@ -154,6 +154,8 @@ let run (address: IPEndPoint) =
             relay.Reset()
             packet "ok"
         | "leader" -> wait ((node()).GetMembershipAsync()) |> result configured
+        | "backup" when IPAddress.IsLoopback address.Address && m.Run <> Guid.Empty ->
+            wait ((node()).BackupAsync(localBackupPath m.Run)) |> result (fun _ -> packet "ok")
         | "progress" -> wait ((node()).GetMemberProgressAsync()) |> result report
         | "catchup" -> wait ((node()).WaitForCatchUpAsync m.Config) |> result report
         | "add" -> wait ((node()).AddMemberAsync(m.Config,Array.exactlyOne m.Reports)) |> result configured

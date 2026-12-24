@@ -151,6 +151,43 @@ let ``cancellation after a part leaves no published output and rejects unsafe pa
 }
 
 [<Fact>]
+let ``cluster restore cancellation before publication preserves the live directory and allows retry`` () = task {
+    use work = new Workspace()
+    let items = Inventory()
+    let live,backup,target = work.Path "live",work.Path "backup",work.Path "replicas"
+    let members = ClusterTests.endpoints () |> List.ofArray
+    use! db = Db.openAsync items.Schema live
+    do! commit db (fun tx -> equal (Ok 9) (items.Reserve tx 1))
+    let! report = db.BackupAsync backup
+    let info = (require report).Info
+    let restore output options =
+        Cluster.restoreWithOptionsAsync (Guid.NewGuid()) members items.Schema items.Commands backup output options
+    let! _ = Assert.ThrowsAsync<IOException>(Func<Task>(fun () -> restore live RestoreOptions.Default))
+    for stopAt in [1;3] do
+        use stop = new CancellationTokenSource()
+        let progress = ResizeArray<int>()
+        let settings =
+            { CancellationToken = stop.Token
+              ReplicasWritten = Some { new IProgress<int> with
+                                           member _.Report n =
+                                               progress.Add n
+                                               if n = stopAt then stop.Cancel() } }
+        let pending = restore target settings
+        let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(Func<Task>(fun () -> pending))
+        Assert.True(pending.IsCanceled)
+        equal [1..stopAt] (List.ofSeq progress)
+        Assert.Empty work.Stages
+        Assert.False(Directory.Exists target)
+        let! verified = Backup.verifyAsync items.Schema backup
+        equal info verified
+    let! restored = restore target RestoreOptions.Default
+    equal info restored
+    for n in 0..2 do Assert.True(File.Exists(Path.Combine(target,string n,"cluster.seed")))
+    equal (Ok (Some 9,[|1|],[|1|])) (db.Read items.Read)
+    do! commit db (fun tx -> equal (Ok 8) (items.Reserve tx 2))
+}
+
+[<Fact>]
 let ``process exit during export leaves the source usable and never publishes a partial backup`` () = task {
     use work = new Workspace()
     let schema, numbers, _, _ = tables ()

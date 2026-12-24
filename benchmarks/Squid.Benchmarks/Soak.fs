@@ -13,15 +13,15 @@ let private require = function
     | Ok value -> value
     | Error error -> failwithf "Operation failed: %A" error
 
-let private endpoints () =
-    let listeners = List.init 3 (fun _ -> new TcpListener(IPAddress.Loopback, 0))
+let endpoints count =
+    let listeners = List.init count (fun _ -> new TcpListener(IPAddress.Loopback, 0))
     try
         for listener in listeners do listener.Start()
         listeners |> List.map (fun l -> l.LocalEndpoint :?> IPEndPoint)
     finally
         for listener in listeners do listener.Stop()
 
-let private ready (nodes: ClusterNode<int, int> list) = task {
+let ready (nodes: ClusterNode<int, int> list) = task {
     let timer = Stopwatch.StartNew()
     let mutable leader = None
     while leader.IsNone && timer.Elapsed < TimeSpan.FromSeconds 30. do
@@ -91,7 +91,7 @@ let run duration = task {
                   let current = defaultArg (tx.TryGet(table, 0)) 0 + delta
                   tx.Put(table, current)
                   Ok current }
-        let members, id = endpoints (), Guid.NewGuid()
+        let members, id = endpoints 3, Guid.NewGuid()
         let start i = Cluster.startAsync (Cluster.options id (path (string i)) members[i] members) schema commands
         let options = { DatabaseOptions.Default with CheckpointWalBytes = Some 65536L }
         let cycle expected = task {

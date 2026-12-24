@@ -9,6 +9,7 @@
     <Compile Include="Log.fs" />
     <Compile Include="Membership.fs" />
     <Compile Include="Cluster.fs" />
+    <Compile Include="ClientRouting.fs" />
     <Compile Include="Client.fs" />
     <Compile Include="PeerTls.fs" />
     <InternalsVisibleTo Include="Squid.Tests" />

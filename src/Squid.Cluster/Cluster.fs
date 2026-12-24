@@ -128,6 +128,12 @@ module internal Requests =
 [<RequireQualifiedAccess>]
 type BackupRequest = Accepted | Rejected | Conflict | NotRecorded | Acknowledged | Expired
 
+/// Progress is reported for complete replicas in staging, before atomic publication.
+type RestoreOptions =
+    { CancellationToken: CancellationToken
+      ReplicasWritten: IProgress<int> option }
+    static member Default = { CancellationToken = CancellationToken.None; ReplicasWritten = None }
+
 type ClusterNode<'Command, 'Reply> internal
     (options: NodeOptions, commands: Commands<'Command, 'Reply>, owner, tables, identity,
      membership: MemberStore, databaseId: string,
@@ -694,8 +700,8 @@ module Cluster =
             w.Write(Checkpoint.schemaBytes tables))
         |> SHA256.HashData
 
-    let private readBackup tables (commands: Commands<'C,'R>) source =
-        let saved = Archive.read tables source CancellationToken.None
+    let private readBackup tables (commands: Commands<'C,'R>) source token =
+        let saved = Archive.read tables source token
         match saved.Formats with
         | Some formats when formats <> (commands.Command.FormatId, commands.Reply.FormatId) ->
             Wal.invalid "Incompatible command or reply format."
@@ -705,6 +711,7 @@ module Cluster =
             for s in saved.Sessions.Values do yield! s.Pending.Values
         }
         for receipt in responses do
+            token.ThrowIfCancellationRequested()
             if receipt.Accepted then
                 match commands.Reply.Decode(Array.copy receipt.Response) with
                 | Error message -> Wal.invalid $"Cannot decode stored reply: {message}"
@@ -715,7 +722,7 @@ module Cluster =
     let checkRequestsAsync schema commands source (requests: seq<Guid * 'C>) =
         let _, tables = definitions schema commands
         Task.Run(fun () ->
-            let saved = readBackup tables commands source
+            let saved = readBackup tables commands source CancellationToken.None
             requests |> Seq.fold (fun statuses (id, command) ->
                 if Map.containsKey id statuses then invalidArg "requests" "Supply one command per request ID."
                 let status =
@@ -730,7 +737,7 @@ module Cluster =
     let checkSessionRequestsAsync schema commands source (requests: seq<SessionRequest * 'C>) =
         let _, tables = definitions schema commands
         Task.Run(fun () ->
-            let saved = readBackup tables commands source
+            let saved = readBackup tables commands source CancellationToken.None
             requests |> Seq.fold (fun statuses (key, command) ->
                 if key.Sequence <= 0L || Map.containsKey key statuses then
                     invalidArg "requests" "Supply one command per positive sequence."
@@ -751,35 +758,43 @@ module Cluster =
         SHA256.HashData file
 
     /// Offline bootstrap. Numbered directories correspond to the caller's endpoint order.
-    let restoreAsync clusterId members schema commands source destination =
+    let restoreWithOptionsAsync clusterId members schema commands source destination (options: RestoreOptions) =
         Membership.validate members
         if List.length members = 4 then invalidArg "members" "Restore to three or five members."
         let _, tables = definitions schema commands
         let identity = identify clusterId [] tables commands
-        Task.Run(fun () ->
-            let saved = readBackup tables commands source
+        let token = options.CancellationToken
+        Task.Run((fun () ->
+            let saved = readBackup tables commands source token
             if saved.Info.SourceClusterId = Some clusterId then
                 Wal.invalid "Restore requires a new cluster ID."
             // Requests beyond the cut may have run on the old cluster. Replay
             // retained replies but require reconciliation and a fresh session to write.
             let sessions = saved.Sessions |> Map.map (fun _ s -> { s with Sealed = true })
             let state = LogFormat.create saved.Root saved.Receipts sessions
-            Archive.publish source destination CancellationToken.None (fun stage ->
+            Archive.publish source destination token (fun stage ->
                 for i, endpoint in List.indexed members do
+                    token.ThrowIfCancellationRequested()
                     let dir = Directory.CreateDirectory(Path.Combine(stage, string i))
                     dir.CreateSubdirectory("state") |> ignore
                     dir.CreateSubdirectory("log") |> ignore
                     let seed = Path.Combine(dir.FullName, "cluster.seed")
                     do
                         use file = new FileStream(seed, FileMode.CreateNew, FileAccess.Write)
-                        for bytes in LogFormat.blocks identity state do file.Write bytes
+                        for bytes in LogFormat.blocks identity state do
+                            token.ThrowIfCancellationRequested()
+                            file.Write bytes
                         file.Flush(true)
                     let digest = Membership.binding identity identity (seedDigest seed)
                     use storage = new MemberStore(Path.Combine(dir.FullName,"cluster.members"), digest)
                     storage.InitializeAsync(members).GetAwaiter().GetResult()
                     use meta = new FileStream(Path.Combine(dir.FullName, "cluster.meta"), FileMode.CreateNew, FileAccess.Write)
                     Wal.writeSynced meta [| Membership.metadata identity digest endpoint |]
-                saved.Info))
+                    options.ReplicasWritten |> Option.iter (fun p -> p.Report(i + 1))
+                saved.Info)), token)
+
+    let restoreAsync clusterId members schema commands source destination =
+        restoreWithOptionsAsync clusterId members schema commands source destination RestoreOptions.Default
 
     let internal startWithTiming (timing: (ElectionTimeout * TimeSpan) option) (joining: ClusterMembership option)
                                  (options: NodeOptions) (schema: Schema) (commands: Commands<'C, 'R>) = task {

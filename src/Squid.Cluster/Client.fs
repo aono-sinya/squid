@@ -51,16 +51,16 @@ module ClientDispatch =
             | ClientRequest.Acknowledge(id, n) -> node.AcknowledgeAsync(id, n) |> done'
             | ClientRequest.Expire id -> node.ExpireSessionAsync id |> done'
 
-type ClusterClient<'C,'R>
-    (members: IPEndPoint list, commandCodec: Codec<'C>,
-     send: IPEndPoint -> ClientRequest<'C> -> CancellationToken -> Task<Result<ClientResponse<'R>, ClusterError>>,
-     ?timeout: TimeSpan, ?retryDelay: TimeSpan) =
-    let endpoints = members |> List.distinct |> List.toArray
+[<RequireQualifiedAccess>]
+type private CallKind = Probe | Read | Write
+
+type ClusterClient<'C,'R> private
+    (routing: ClientRouting, commandCodec: Codec<'C>,
+     send: ClientEndpoint -> ClientRequest<'C> -> CancellationToken -> Task<Result<ClientResponse<'R>, ClusterError>>,
+     timeout: TimeSpan option, retryDelay: TimeSpan option) =
     let deadline = defaultArg timeout (TimeSpan.FromSeconds 10.)
     let delay = defaultArg retryDelay (TimeSpan.FromMilliseconds 50.)
-    let mutable preferred = 0
     do
-        Membership.validate members
         for interval in [deadline; delay] do
             if interval.TotalMilliseconds < 1. || interval.TotalMilliseconds > 4294967294. then
                 invalidArg "timeout" "Expected a positive timer interval."
@@ -70,27 +70,45 @@ type ClusterClient<'C,'R>
     let found = function ClientResponse.Missing -> Ok None | ClientResponse.Value x -> Ok(Some x) | _ -> unexpected
     let value = function ClientResponse.Value x -> Ok x | _ -> unexpected
 
-    let route write make project = task {
+    let route kind make project = task {
+        let write = kind = CallKind.Write
         use timer = new CancellationTokenSource(deadline)
         let token = timer.Token
-        let mutable cursor = Volatile.Read(&preferred)
+        let mutable routes = routing.Current
+        let mutable cursor = routes.Preferred
+        let mutable tried = 0
         let mutable suggested = None
         let mutable result = None
         let mutable unknown = false
         while result.IsNone && not token.IsCancellationRequested do
+            let latest = routing.Current
+            if not (obj.ReferenceEquals(latest, routes)) then
+                routes <- latest
+                cursor <- routes.Preferred
+                suggested <- None
+                tried <- 0
+            let generation = routes
+            let endpoints = generation.Endpoints
             // A stale hint can add a probe but never starve the regular rotation.
             let followingHint = suggested.IsSome
             let index = defaultArg suggested cursor
-            if not followingHint then cursor <- (cursor + 1) % endpoints.Length
+            if not followingHint then
+                cursor <- (cursor + 1) % endpoints.Length
+                tried <- tried + 1
             suggested <- None
             let endpoint = endpoints[index]
+            // Reserve time for discovery and a retry even if every old address stalls.
+            let slots = if routing.CanRefresh then endpoints.Length + 2 else endpoints.Length
+            let budget = TimeSpan.FromMilliseconds(max 1. (deadline.TotalMilliseconds / float slots))
             let! response = task {
                 use attempt = CancellationTokenSource.CreateLinkedTokenSource(token)
-                attempt.CancelAfter(TimeSpan.FromMilliseconds(max 1. (deadline.TotalMilliseconds / float endpoints.Length)))
+                attempt.CancelAfter(budget)
                 let ct = attempt.Token
                 try
                     let request = make ()
-                    let pending = Task.Run<Result<ClientResponse<'R>, ClusterError>>((fun () -> send endpoint request ct), ct)
+                    let pending = Task.Run<Result<ClientResponse<'R>, ClusterError>>((fun () ->
+                        if obj.ReferenceEquals(generation, routing.Current) then send (endpoint.Copy()) request ct
+                        else Task.FromResult(Error (NotLeader None))), ct)
                     return! pending.WaitAsync(ct)
                 with
                 | :? HttpRequestException | :? SocketException | :? IOException
@@ -99,16 +117,27 @@ type ClusterClient<'C,'R>
                 | ex -> return Error (LocalError (CallbackFailed ex))
             }
             match response with
+            | Ok _ when kind = CallKind.Probe && not (obj.ReferenceEquals(generation, routing.Current)) ->
+                // A leader probe for a retired generation cannot guide the next call.
+                ()
             | Ok data ->
-                Volatile.Write(&preferred, index)
-                result <- Some (project endpoint data)
+                routes.Preferred <- index
+                result <- Some (project endpoint.Raft data)
             | Error ((NotLeader _ | NoQuorum | QueueFull | QueueTimeout | OutcomeUnknown | LocalError Closed) as error) ->
                 if error = OutcomeUnknown && write then unknown <- true
                 suggested <-
                     match error with
-                    | NotLeader (Some next) when not followingHint && not (next.Equals endpoint) ->
-                        endpoints |> Array.tryFindIndex (fun ep -> ep.Equals next)
+                    | NotLeader (Some (:? IPEndPoint as next)) when not followingHint && next <> endpoint.Raft ->
+                        endpoints |> Array.tryFindIndex (fun ep -> ep.Raft = next)
                     | _ -> None
+                // A failed rotation can discover a replacement. Never pass an
+                // unverified hint to the source, and retain the original deadline.
+                if routing.CanRefresh && tried >= endpoints.Length && obj.ReferenceEquals(routes, routing.Current) then
+                    tried <- 0
+                    use refresh = CancellationTokenSource.CreateLinkedTokenSource(token)
+                    refresh.CancelAfter(budget)
+                    let! _ = routing.Refresh(refresh.Token)
+                    ()
                 try do! Task.Delay(delay, token)
                 with :? OperationCanceledException -> ()
             | Error error ->
@@ -118,7 +147,8 @@ type ClusterClient<'C,'R>
         return defaultArg result (Error (if unknown then OutcomeUnknown else DeadlineExceeded))
     }
 
-    let call write request project = route write (fun () -> request) (fun _ -> project)
+    let call write request project =
+        route (if write then CallKind.Write else CallKind.Read) (fun () -> request) (fun _ -> project)
 
     // Capture bytes once. Each attempt receives a fresh decoded value, even if
     // the caller or a transport mutates an array in a command after submission.
@@ -129,11 +159,36 @@ type ClusterClient<'C,'R>
                 match commandCodec.Decode(Array.copy payload) with
                 | Ok copy when commandCodec.Encode copy = payload -> wrap copy
                 | _ -> invalidOp "Command codec must round-trip deterministically."
-            route true make (fun _ -> value)
+            route CallKind.Write make (fun _ -> value)
         with ex -> Task.FromResult(Error (LocalError (CodecError ex.Message)))
 
+    /// Fixed list. The original constructor and Raft-address transport remain available.
+    new (members: IPEndPoint list, commandCodec: Codec<'C>,
+         send: IPEndPoint -> ClientRequest<'C> -> CancellationToken -> Task<Result<ClientResponse<'R>, ClusterError>>,
+         ?timeout: TimeSpan, ?retryDelay: TimeSpan) =
+        ClusterClient(ClientRouting.Fixed members, commandCodec, (fun route -> send route.Raft), timeout, retryDelay)
+
+    /// Both initial membership and the address mapping must come from trusted configuration.
+    new (initial: ClusterMembership, allowed: ClientEndpoint list, commandCodec: Codec<'C>,
+         send: ClientEndpoint -> ClientRequest<'C> -> CancellationToken -> Task<Result<ClientResponse<'R>, ClusterError>>,
+         fetchMembership: MembershipSource, ?timeout: TimeSpan, ?retryDelay: TimeSpan) =
+        ClusterClient(ClientRouting.Dynamic(initial, allowed, fetchMembership), commandCodec, send, timeout, retryDelay)
+
+    /// Last installed routing configuration, not a live quorum read. None for fixed clients.
+    member _.CurrentMembership = routing.Membership
+
+    /// Install a trusted, leader-confirmed configuration obtained out of band.
+    member _.UpdateMembership(configuration) = routing.Update configuration
+
+    member _.RefreshMembershipAsync() = task {
+        use timer = new CancellationTokenSource(deadline)
+        return! routing.Refresh(timer.Token)
+    }
+
+    /// Returns the Raft identity, even when the application API uses a different port.
     member _.FindLeaderAsync() =
-        route false (fun () -> ClientRequest.Probe) (fun ep response -> done' response |> Result.map (fun () -> ep))
+        route CallKind.Probe (fun () -> ClientRequest.Probe)
+            (fun ep response -> done' response |> Result.map (fun () -> Membership.endpoint ep))
     member _.ExecuteAsync(id, command) = execute (fun c -> ClientRequest.Execute(id, c)) command
     member _.LookupAsync(id) = call false (ClientRequest.Lookup id) found
     member _.OpenSessionAsync(id) = call true (ClientRequest.Open id) done'

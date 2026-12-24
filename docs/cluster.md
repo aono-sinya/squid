@@ -38,7 +38,7 @@ $nodes = foreach ($i in 0..2) {
 
 ## 予約と再送
 
-同じPowerShellで以下を実行します。ここでは動作確認のため手動でリーダーを探索します。[F#クライアント](sessions.md)では探索と再試行が自動化されています。
+同じPowerShellで以下を実行します。ここでは動作確認のため手動でリーダーを探索します。[F#クライアント](sessions.md)では探索と再試行が自動化されています。動的更新を有効にする場合は、[接続先の登録と構成取得](client-routing.md)を参照してください。
 
 ```powershell
 function Find-SquidLeader {

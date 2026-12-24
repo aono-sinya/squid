@@ -5,8 +5,6 @@ open System.Diagnostics
 open System.IO
 open System.Net
 open System.Reflection
-open System.Security.Cryptography
-open System.Text.Json
 open System.Threading
 open Squid.Cluster
 open Squid.Drill.Protocol
@@ -77,18 +75,13 @@ let private until label probe =
         | None -> Thread.Sleep 100; loop ()
     loop ()
 
-let private run (nodes: Target[]) =
+let private run keepBackup (nodes: Target[]) =
     let runId = Guid.NewGuid()
     let directory = Directory.CreateDirectory(".squid-drill")
     let path = Path.Combine(directory.FullName,string runId + ".jsonl")
     printfn "Journal %s" path
     use file = new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.Read)
-    let record entry =
-        let bytes = JsonSerializer.SerializeToUtf8Bytes entry
-        file.Write bytes
-        file.WriteByte 10uy
-        file.Flush(true)
-    let log kind data = record {| utc = DateTimeOffset.UtcNow; run = runId; kind = kind; data = data |}
+    let log kind data = RecoveryJournal.append file {| utc = DateTimeOffset.UtcNow; run = runId; kind = kind; data = data |}
     let agents = ResizeArray<Agent>()
     let requests = ResizeArray<Guid>()
     let accepted = Collections.Generic.Dictionary<Guid,int>()
@@ -143,8 +136,7 @@ let private run (nodes: Target[]) =
         let send slot id op =
             if not (requests.Contains id) then requests.Add id
             let seqNo = requests.IndexOf id + 1
-            let input = Squid.Reservations.Program.commands.Command.Encode { Id = id; Sku = sku; Quantity = quantity }
-            let digest = Convert.ToHexString(SHA256.HashData input)
+            let digest = RecoveryJournal.order id "reserve" |> RecoveryJournal.digest
             unresolved.Add id |> ignore
             log "send" {| sequence = seqNo; request = id; input = digest; node = slot; scenario = scenario |}
             let r = call slot { packet op with Id = id }
@@ -300,6 +292,10 @@ let private run (nodes: Target[]) =
         start active
         let _,last = verify kept
         check (last.Version = final.Version && last.Members = final.Members) "Membership changed after re-election."
+        if keepBackup then
+            let live,_ = leader kept
+            ok live { packet "backup" with Run = runId } |> ignore
+            printfn "Backup %s" (localBackupPath runId)
         check (unresolved.Count = 0 && minority = 0) "Unresolved requests or minority successes."
         passed <- true
     finally
@@ -318,9 +314,18 @@ let main args =
     try
         match args with
         | [|"--worker"; bind|] -> Worker.run (IPEndPoint.Parse bind)
-        | [|"--local"|] -> run (Array.create 4 {Host = None; Address = IPEndPoint(IPAddress.Loopback,0)}); 0
-        | [|"--ssh"; path|] -> run (targets path); 0
-        | _ -> eprintfn "Usage: Squid.Drill --local | --ssh HOSTS"; 2
+        | [|"--local"|] | [|"--local"; "--backup"|] ->
+            run (args.Length = 2) (Array.create 4 {Host = None; Address = IPEndPoint(IPAddress.Loopback,0)})
+            0
+        | [|"--ssh"; path|] -> run false (targets path); 0
+        | [|"--reconcile"; journal; backup|] -> RecoveryJournal.local journal backup; 0
+        | [|"--interrupt-restore"; run|] -> Recovery.interrupt (Guid.Parse run)
+        | [|"--recovery"|] -> Recovery.run None
+        | [|"--recovery"; rto; rpo; count|] ->
+            match Int64.TryParse rto, Int64.TryParse rpo, Int32.TryParse count with
+            | (true,t), (true,p), (true,n) when t >= 0L && p >= 0L && n >= 0 -> Recovery.run (Some(t,p,n))
+            | _ -> eprintfn "Specify nonnegative recovery ms, exposure ms and request count."; 2
+        | _ -> eprintfn "Usage: Squid.Drill --local [--backup] | --ssh HOSTS | --reconcile JOURNAL BACKUP | --recovery [RTO_MS RPO_MS MAX_REQUESTS]"; 2
     with ex ->
         eprintfn "Drill failed: %s" ex.Message
         1

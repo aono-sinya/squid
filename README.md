@@ -205,7 +205,7 @@ stock=1 orders=1
 | [samples/Queries.fsx](samples/Queries.fsx) | 2ページ目も変更前の価格256円が見える。一意制約違反は拒否される |
 | [samples/Changes.fsx](samples/Changes.fsx) | 配信を2回試みても受信側の業務更新は1回になる |
 | [samples/Migration.fsx](samples/Migration.fsx) | 旧形式の3行を変換する。末尾に未使用の作業先を指定する（例 `./migration-demo`） |
-| [samples/Membership.fsx](samples/Membership.fsx) | ローカルの3ノードに1台を追加し、旧ノードを除外して再送結果を確認する |
+| [samples/Membership.fsx](samples/Membership.fsx) | 3→4→3のノード交換中にクライアントの接続先を更新し、同じ要求IDの再送結果を確認する |
 
 ## 複数行テーブルとセーブポイント
 
@@ -430,6 +430,7 @@ try {
 | --- | --- | --- |
 | `GET /stock/{sku}` | 読み取り | 確定済みの残数と注文数を取得 |
 | `POST /reserve/{id}/{sku}/{quantity}` | 更新 | GUIDで注文を識別し、指定数量を予約 |
+| `GET /membership` | 読み取り | リーダーが過半数を確認してから、DB識別子、構成の版、適用位置、Raftアドレスを返す |
 | `GET /health/live` | 読み取り | HTTPプロセスが応答できるかを確認 |
 | `GET /health/local` | 読み取り | 接続先の役割とログの適用遅れを確認 |
 | `GET /health/ready` | 読み取り | このノードが過半数を確認して業務を受け付けられる場合に200、それ以外は503 |
@@ -443,6 +444,7 @@ try {
 - リーダーの `ExecuteAsync(requestId, command)` は、変更集合と要求ID、応答をまとめて複製します。過半数の確定とローカル適用後に結果を返します。
 - `ReadAsync` は過半数への確認と適用待ちを行います。フォロワーや通信が途切れたリーダーから、古いデータを成功として返すことを防ぎます。
 - `ClusterClient` がリーダー探索、期限付きの再試行、結果照会を提供します。従来のGUID要求は履歴を全件保持します。セッション方式では連番順に更新し、受領済みの応答を `AcknowledgeAsync` で整理できます。
+- [クライアントの接続先更新](docs/client-routing.md)を使うと、交換候補のRaftアドレスと業務APIを事前に許可し、同じクライアントで構成変更に追従できます。追加・除外の確定後に `client.RefreshMembershipAsync()` を呼びます。通常の再試行で接続先を一巡した場合も、元の期限内で構成を再取得します。
 - [セッションと認証の手順](docs/sessions.md)に、再送保証、Raft相互TLS、アプリケーションの認証と監査をまとめています。予約サンプルは読み取り用と更新用のトークンが必要です。
 - [ノード交換の手順](docs/membership.md)では、3台のうち1台を停止し、4台目を追加して追従を確認してから旧ノードを除外します。ビルド後に `dotnet fsi samples/Membership.fsx` で[交換例](samples/Membership.fsx)を実行できます。
 - `node.LocalStatus` で役割、適用位置、待機数、表別行数、要求履歴件数と応答サイズを確認できます。[受付上限とエラー別の再送手順](docs/cluster.md#受付制御と状態確認)も参照してください。
@@ -482,6 +484,16 @@ $journal = Get-ChildItem -LiteralPath .squid-drill -Filter '*.jsonl' |
 
 現行シナリオの期待値は `Attempts=8`、`Confirmed=5`、`Unresolved=0`、`DiagnosticsChecked=True` です。[CI・障害試験の手順と測定結果](docs/drill.md)に、記録の読み方と独立したホストでの試験手順をまとめています。
 
+### バックアップからの復旧訓練
+
+```powershell
+dotnet run --project tools/Squid.Drill -c Release -- --recovery
+```
+
+試験用の3ノードでバックアップを取得し、破損したコピーの拒否と復元の強制中断を試します。注文テーブルとOutboxを移行し、別のクラスタIDで復元した後、GUID要求・セッション要求・模擬決済・配信記録を照合します。`.squid-drill/recovery-<実行ID>/report.json` の `reviewSequences` に、再開前に確認が必要な要求を表示します。未記録の要求は自動再送しません。
+
+[復旧訓練の手順](docs/recovery.md)に、時間と件数の目標指定、報告書の見方、既存の障害試験で `--local --backup` を指定して `--reconcile` で照合する方法をまとめています。
+
 ## 性能計測
 
 ```powershell
@@ -490,9 +502,20 @@ dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --no-metrics
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --group-commit
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --diagnostics
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --soak 3600
+dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --capacity-case mixed session3 500
+dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --capacity capacity.csv
 ```
 
-[計測プロジェクト](benchmarks/Squid.Benchmarks/Program.fs)は1万行を100グループに均等に分け、主キー検索、100件を返す索引検索、同じ条件の全件走査を計測します。更新は8つのタスクから同一キー（hot）と異なるキー（distinct）に対して行い、`Memory` と `Durable` を分けて集計します。永続化には専用の一時ディレクトリを使います。
+単体版と3・5ノードの比較には `--capacity` を使います。既存ファイルを上書きしないため、出力先に新しいCSV名を指定します。既定では10種類の負荷と5構成を各3回実行し、毎回データと索引、複製版の要求履歴を再起動の前後で照合します。試しに1件だけ実行するには `--capacity-case mixed session3 500` で、3ノードのセッション方式に読み取り400件と更新100件を送ります。すべて同一マシン上の試験です。
+
+```powershell
+./tools/Measure-Capacity.ps1 -Path capacity.csv |
+    Format-Table profile, mode, ops_s, write_p99_ms, read_p99_ms, receipts, restart_ms
+```
+
+[測定条件・実測結果と改善の優先順位](docs/capacity.md)にCSVの読み方、繰り返し回数の変更方法、環境の制約をまとめました。
+
+[計測プロジェクト](benchmarks/Squid.Benchmarks/Program.fs)の引数なしの実行では1万行を100グループに均等に分け、主キー検索、100件を返す索引検索、同じ条件の全件走査を計測します。更新は8つのタスクから同一キー（hot）と異なるキー（distinct）に対して行い、`Memory` と `Durable` を分けて集計します。永続化には専用の一時ディレクトリを使います。
 
 | 出力 | 意味 |
 | --- | --- |

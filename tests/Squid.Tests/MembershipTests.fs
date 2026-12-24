@@ -53,6 +53,36 @@ type private Group() =
         let options = Cluster.options id (this.Path i) endpoints[i] original
         { options with SnapshotEvery = 3; Timeout = TimeSpan.FromSeconds 5. }
     member _.Node i = nodes[i].Value
+    member _.Client(initial, ?loseReply: unit -> Task) =
+        // Simulate an application transport whose ports differ from the Raft ports.
+        let routes = endpoints |> Array.mapi (fun i ep -> { Raft = ep; Api = IPEndPoint(IPAddress.Loopback, 18000+i) })
+        let mutable loss = loseReply
+        let send route request (ct: CancellationToken) = task {
+            let i = route.Api.Port - 18000
+            equal endpoints[i] route.Raft
+            match nodes[i] with
+            | Some node ->
+                let! reply = node.DispatchAsync request
+                match loss, request, reply with
+                | Some pause, ClientRequest.Execute _, Ok _ ->
+                    loss <- None
+                    do! (pause ()).WaitAsync(ct)
+                    return raise (IOException "Response lost during replacement")
+                | _ -> return reply
+            | None -> return Error (LocalError Closed)
+        }
+        let fetch candidates (ct: CancellationToken) = task {
+            let mutable result = Error NoQuorum
+            for route in candidates do
+                ct.ThrowIfCancellationRequested()
+                match nodes[route.Api.Port - 18000] with
+                | Some n when n.IsLeader ->
+                    let! config = n.GetMembershipAsync()
+                    result <- config
+                | _ -> ()
+            return result
+        }
+        ClusterClient(initial, List.ofArray routes, Codec.int32, send, fetch, timeout = TimeSpan.FromSeconds 60.)
     member this.Start i = task {
         let! node = ClusterTests.startReplica (this.Options i) schema commands
         nodes[i] <- Some node
@@ -111,13 +141,19 @@ type private Group() =
 let ``a failed voter can be replaced through a caught up fourth member`` () = task {
     use g = new Group()
     do! g.StartAll [0;1;2]
-    let! leaderId,node,_ = g.Leader()
+    let! leaderId,node,initial = g.Leader()
+    let committed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let pause () =
+        committed.SetResult()
+        release.Task
+    let client = g.Client(initial, loseReply = pause)
     let old = (leaderId + 1) % 3
     let other = (leaderId + 2) % 3
     let survivors = [leaderId;other;3]
     let request = Guid.NewGuid()
-    let! value = get (node.ExecuteAsync(request,7))
-    equal 7 value
+    let pending = client.ExecuteAsync(request,7)
+    do! committed.Task.WaitAsync(TimeSpan.FromSeconds 10.)
     do! g.Stop old
     let! current = get (node.GetMembershipAsync())
     use events = node.SubscribeSystem() |> require
@@ -129,6 +165,15 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     | other -> failwithf "Wrong database accepted %A" other
     let! expanded = get (node.AddMemberAsync(current,receiver))
     equal 4 expanded.Members.Length
+    let! four = get (client.RefreshMembershipAsync())
+    equal expanded.Members four.Members
+    // Lose the committed reply after publishing the new routes. The same
+    // in-flight call must recover its receipt without applying +7 twice.
+    release.SetResult()
+    let! replay = get pending
+    equal 7 replay
+    let! once = g.Read node
+    equal (Some 7) once
     Assert.True(expanded.Version > current.Version)
     let! missing = node.RemoveMemberAsync(expanded,g.Address old,[])
     match missing with
@@ -141,6 +186,8 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     | result -> failwithf "Stale configuration accepted %A" result
     let! final = get (node.RemoveMemberAsync(expanded,g.Address old,proofs))
     equal (survivors |> List.map g.Address |> List.sortBy string) final.Members
+    let! three = get (client.RefreshMembershipAsync())
+    equal final.Members three.Members
     let observed = ResizeArray<ClusterEvent>()
     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
     while not (observed.Contains(ClusterEvent.MemberRemoved(string (g.Address old)))) do
@@ -151,7 +198,7 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
     do! g.StartAll survivors
     let! _,next,restarted = g.Leader()
     equal final.Members restarted.Members
-    let! retry = get (next.ExecuteAsync(request,7))
+    let! retry = get (client.ExecuteAsync(request,7))
     equal 7 retry
     let! read = g.Read next
     equal (Some 7) read
@@ -175,10 +222,11 @@ let ``a failed voter can be replaced through a caught up fourth member`` () = ta
 let ``three to five voters survive leader loss and restart at each membership boundary`` () = task {
     use g = new Group()
     do! g.StartAll [0;1;2]
-    let! _,initial,_ = g.Leader()
+    let! _,initial,config = g.Leader()
+    let client = g.Client config
     let request, rejected, sessionId = Guid.NewGuid(),Guid.NewGuid(),Guid.NewGuid()
     let session = { SessionId = sessionId; Sequence = 1L }
-    let! success = get (initial.ExecuteAsync(request,10))
+    let! success = get (client.ExecuteAsync(request,10))
     equal 10 success
     let! reject = initial.ExecuteAsync(rejected,-5)
     equal (Error (Rejected "negative")) reject
@@ -200,10 +248,15 @@ let ``three to five voters survive leader loss and restart at each membership bo
         let! candidate = g.Join next before
         let! expanded = get (leader.AddMemberAsync(before,candidate))
         equal (next+1) expanded.Members.Length
+        let! learned = get (client.RefreshMembershipAsync())
+        equal expanded.Members learned.Members
+        equal expanded.Version learned.Version
         let! _ = g.Confirm expanded [0..next]
         do! g.Stop former
         let! _,elected,after = g.Leader()
         equal expanded.Members after.Members
+        let! repeated = get (client.ExecuteSessionAsync(session,2))
+        equal 12 repeated
         do! verify elected
         do! g.StopAll()
         do! g.StartAll [0..next]
