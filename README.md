@@ -10,16 +10,18 @@ Squid は F# / .NET 10 のアプリケーションに組み込んで使うデー
 | --- | --- | --- |
 | テスト用データや再生成できるキャッシュを扱う | `Memory` と `Db.openMemory` | 空の状態から開始 |
 | 注文や在庫をローカルに残す | `Durable` と `Db.openAsync` | スナップショットと更新ログ（WAL）から復旧 |
+| 大きな行を主キーで読み書きし、メモリ常駐量を抑える | [`Disk`](docs/disk.md) と `Db.openAsyncWithOptions` | 永続データからディスク上の主キー索引を再構築 |
 | 1台が停止しても他のノードで処理を続ける | `Squid.Cluster` と Raft、初期構成は3台または5台 | 各ノードが復旧し、過半数を確保してリーダーが受付を再開 |
+| テナントごとに更新先を分ける | [`PartitionSchema` と `PartitionClient`](docs/partitions.md) | 各Raftグループで復旧し、中断した移動は `ResumeAsync` で再開 |
 
-どの構成でも全行と索引をメモリに保持します。クラスタでは各ノードに全データのコピーが必要です。容量を見積もる際は、要求履歴やカーソルが保持する旧版も考慮してください。
+`Memory` と `Durable` は全行と索引をメモリに保持します。単体版の `Disk` はディスク上の行と主キー索引、メモリ内の変更キーとキャッシュを使います。クラスタでは各ノードに所属グループの全データのコピーが必要です。容量を見積もる際は、要求履歴やカーソルが保持する旧版も考慮してください。
 
 **目次**
 
 - [最初のサンプル](#最初のサンプル) · [自分のF#プロジェクトに組み込む](#自分のプロジェクトに組み込む)
 - [基本操作とエラー処理](#基本操作とエラー処理) · [サンプル一覧](#サンプル一覧) · [複数行テーブル](#複数行テーブルとセーブポイント) · [索引と検索](#二次索引と全件走査) · [変更通知](#変更通知と外部連携)
 - [永続DBの運用](#永続dbの運用) · [バックアップと復元](#オンラインバックアップ) · [スキーマ移行](#スキーマ移行)
-- [Raftクラスタ](#raftクラスタでの複製) · [トラブルシューティング](#トラブルシューティング) · [テストと障害試験](#テストと障害試験) · [性能計測](#性能計測)
+- [Raftクラスタ](#raftクラスタでの複製) · [テナント単位の分割配置](#テナント単位の分割配置) · [トラブルシューティング](#トラブルシューティング) · [テストと障害試験](#テストと障害試験) · [性能計測](#性能計測)
 - [設計](docs/design.md) · [Mnesiaとの機能比較](docs/roadmap.md) · [開発計画](docs/roadmap-14.md)
 
 ## 最初のサンプル
@@ -164,7 +166,7 @@ stock=1 orders=1
 
 ## 基本操作とエラー処理
 
-`DefineSet("stocks", Durable, 1, keyOf, Codec.string, Codec.json<Stock>)` の引数は順に、テーブル名、保存方式、スキーマの版、行から主キーを取り出す関数、キーのコーデック、行のコーデックです。コーデックは値とバイト列の相互変換を担当します。テーブルと索引はすべてDBを開く前に定義します。
+`DefineSet("stocks", Durable, 1, keyOf, Codec.string, Codec.json<Stock>)` の引数は順に、テーブル名、保存方式、スキーマの版、行から主キーを取り出す関数、キーのコーデック、行のコーデックです。コーデックは値とバイト列の相互変換を担当します。テーブルと通常の索引はDBを開く前に定義します。単体版の非一意二次索引は[稼働中に追加](docs/online-index.md)することもできます。
 
 | 操作 | 上の例での書き方 | 動作 |
 | --- | --- | --- |
@@ -200,12 +202,15 @@ stock=1 orders=1
 | --- | --- |
 | [samples/Reservation.fsx](samples/Reservation.fsx) | 在庫と予約の一括更新、同じ予約IDの再送 |
 | [samples/Durable.fsx](samples/Durable.fsx) | カウンターの永続化、復旧、チェックポイント |
+| [samples/Disk.fsx](samples/Disk.fsx) | ディスク主体の表でキャッシュのヒット、上書き、WAL再生後の値を確認する |
 | [samples/Bag.fsx](samples/Bag.fsx) | 定員2名のチームで重複と定員超過だけを取り消す |
 | [samples/Indexes.fsx](samples/Indexes.fsx) | 商品カテゴリの変更直後に索引から商品が移動する |
+| [samples/OnlineIndex.fsx](samples/OnlineIndex.fsx) | 永続化した5万行を更新しながら二次索引を追加し、再起動後にも全件走査と照合する |
 | [samples/Queries.fsx](samples/Queries.fsx) | 2ページ目も変更前の価格256円が見える。一意制約違反は拒否される |
 | [samples/Changes.fsx](samples/Changes.fsx) | 配信を2回試みても受信側の業務更新は1回になる |
 | [samples/Migration.fsx](samples/Migration.fsx) | 旧形式の3行を変換する。末尾に未使用の作業先を指定する（例 `./migration-demo`） |
 | [samples/Membership.fsx](samples/Membership.fsx) | 3→4→3のノード交換中にクライアントの接続先を更新し、同じ要求IDの再送結果を確認する |
+| [samples/Partitions.fsx](samples/Partitions.fsx) | 3台ずつの2グループ間でテナントを移動し、同じ要求を再送する |
 
 ## 複数行テーブルとセーブポイント
 
@@ -235,7 +240,21 @@ let lowStock (db: IDatabase) =
 - `Find` は値が一致する行、`Scan` は全行を配列で返します。該当なしは空配列です。符号化した主キーの短い順、同じ長さではバイト列の辞書順になります。
 - `Transact` 内でも使えます。[検索サンプル](samples/Indexes.fsx)では、商品を別のカテゴリに移した直後に索引を検索し、確定後に全件走査と照合します。
 - 索引名はテーブル内で一意にします。索引値の抽出関数とコーデックは、同じ入力に対して常に同じバイト列を返すようにしてください。索引作成に失敗した更新は `Failed (CodecError ...)` で破棄されます。
-- 永続DBでは起動時に復旧済みの行から索引を再構築します。版を指定しない索引は次回起動時に追加・変更・削除できます。版付き索引や一意制約の変更には[移行](docs/migration.md)が必要です。
+- 永続DBでは起動時に復旧済みの行から索引を再構築します。版を指定しない索引は次回起動時に追加・変更・削除できます。既存の版付き索引の変更や一意制約の追加には[移行](docs/migration.md)が必要です。
+
+### 稼働中に非一意索引を追加する
+
+単体版では `schema.DefineOnlineIndex` で版を指定し、`db.BuildIndexAsync` で構築します。上の在庫表で初めて追加する場合は、DBを開いた後にも宣言できます。次回起動時は同じ定義を開く前に登録してください。
+
+```fsharp
+let byStock = schema.DefineOnlineIndex(stocks, "by-stock", (fun s -> s.Available), Codec.orderedInt32, 1)
+let findEmpty (db: IDatabase) = task {
+    let! built = db.BuildIndexAsync byStock
+    return built |> Result.bind (fun () -> db.Read(fun v -> v.Find(byStock, 0)))
+}
+```
+
+構築中も読み書きできます。公開前の索引を検索すると `IndexNotReady` が返ります。公開済みの索引に再度構築を要求すると `Ok ()` が返ります。[取り消し・復旧・運用上の制約](docs/online-index.md)も参照してください。
 
 ## 範囲検索と分割読み取り、一意制約
 
@@ -261,13 +280,26 @@ let lowStock (db: IDatabase) =
 
 [InventoryApp](#自分のプロジェクトに組み込む) では `Db.openAsync schema directory` で永続DBを開いています。アプリケーションの再起動で保存先が変わらないよう、運用時は専用の絶対パスを設定します。
 
-- **保存先** — ローカルの専用ディレクトリを指定します。新規作成時は空の場所を使います。同じ保存先を同時には開けません。オープン失敗はタスクの例外になります。スキーマの照合対象は全テーブルの名前、種類、保存方式、版、キーと行の `FormatId`、明示的に版を指定した索引の定義です。行型やキー抽出規則を非互換に変更するときは版を上げ、[移行手順](docs/migration.md)に従ってください。
-- **コミット** — `Durable` の更新はトランザクションごとにログ（WAL）を追記し、`Flush(true)` 後に公開します。符号化後の変更集合は最大64 MiBです。`Memory` と `Durable` を一緒に読めますが、両方を同時に更新すると `Error (Failed MixedStorage)` で全件破棄します。
+- **保存先** — ローカルの専用ディレクトリを指定します。新規作成時は空の場所を使います。同じ保存先を同時には開けません。オープン失敗はタスクの例外になります。スキーマの照合対象は全テーブルの名前、種類、永続化の有無、版、キーと行の `FormatId`、明示的に版を指定した索引の定義です。行型やキー抽出規則を非互換に変更するときは版を上げ、[移行手順](docs/migration.md)に従ってください。
+- **コミット** — `Durable` と `Disk` の更新はトランザクションごとにログ（WAL）を追記し、`Flush(true)` 後に公開します。符号化後の変更集合は最大64 MiBです。この2方式は一緒に更新できます。`Memory` 表と永続表を同時に更新すると `Error (Failed MixedStorage)` で全件破棄します。
 - **チェックポイント** — 既定ではWALが64 MiBに達するか、スナップショットに未反映の最初の永続更新から5分経つと実行します。永続テーブルを保存し、新しいWALに切り替える間は後続の更新が待機し、読み取りは続行できます。手動の `let! result = db.CheckpointAsync()` も同じ更新キューで直列に処理します。未反映の更新がなければ保存を省略し、手動要求は `Ok ()` を返します。
 - **結果不明** — 追記・同期中の障害で `Error CommitUnknown` になるとDBは受付を停止します。受理済みの後続処理も失敗します。`DisposeAsync` の完了後に開き直し、同じトランザクションに記録した要求IDなどで結果を確認してから再試行してください。チェックポイントのI/O障害でもDBは停止します。
 - **復旧** — 起動時は `squid.manifest` が指すスナップショットとWALを読み込み、最後の未完フレームだけを切り詰めます。チェックサム不一致や連番の欠落などは起動エラーになります。世代切り替え中に異常終了すると、参照されない世代のファイルが残ることがあります。
 
 検証対象はプロセスの異常終了です。電源断、媒体故障、外部からのファイル改変に対する復旧保証はありません。
+
+### ディスク主体の表
+
+大きな行を主キーで取得する単体版の `set` 表には `Disk` を指定できます。次の例では、読み取りキャッシュの予算をDB全体で1 MiBに設定します。
+
+```fsharp
+let schema = Schema()
+let blobs = schema.DefineSet("blobs", Disk, 1, fst, Codec.string, Codec.pair Codec.string Codec.bytes)
+let options = { DatabaseOptions.Default with DiskCacheBytes = 1024L * 1024L }
+let openBlobs directory = Db.openAsyncWithOptions options schema directory
+```
+
+`TryGet`、`Put`、`Delete`、`UpdateIf` が使えます。二次索引、全件走査、範囲検索、カーソル、変更購読には対応していません。`db.Status.DiskCache` でキャッシュ使用量を確認できます。変更キーとトランザクションのメモリ、一時ファイル用の空き容量も見積もってください。[切り替え方法と実測結果](docs/disk.md)を参照してください。
 
 ### グループコミット
 
@@ -452,6 +484,28 @@ try {
 
 [3プロセスの予約サンプル](samples/Squid.Reservations/Program.fs) · [クラスタのテスト](tests/Squid.Tests/ClusterTests.fs)
 
+## テナント単位の分割配置
+
+独立した店舗や顧客ごとに更新を完結できる場合、`PartitionSchema` でテナントごとの状態と更新関数を定義できます。テナントの配置先は `AssignAsync` で指定します。毎回の更新は配置先のRaftグループだけで確定できます。
+
+```sh
+dotnet build squid.slnx -m:1
+dotnet fsi samples/Partitions.fsx
+```
+
+[サンプル](samples/Partitions.fsx)は1台のPCで6ノードを起動します。`east` の移動中も `west` を更新でき、移動後に `east` への加算を同じ要求IDで再送しても残高は10のままです。
+
+```fsharp
+// サンプルの task 内で使用。app と admin は同じ配置台帳を参照する PartitionClient。
+let! original = require (admin.AssignAsync("east", a))
+let requestId = Guid.NewGuid()
+let! first = require (app.ExecuteAsync("east", requestId, 10))
+let! moved = require (admin.MoveAsync(original, b))
+let! retry = require (app.ExecuteAsync("east", requestId, 10))
+```
+
+状態と再送用履歴を合わせた上限はテナントごとに16 MiBです。複数テナントを含む一括更新は実行前に `CrossPartition` で拒否します。[配置の設定、移動中断からの復旧、通信と容量の制約](docs/partitions.md)を確認してください。
+
 ## トラブルシューティング
 
 | 症状 | 確認すること |
@@ -501,10 +555,13 @@ dotnet run --project benchmarks/Squid.Benchmarks -c Release
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --no-metrics
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --group-commit
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --diagnostics
+dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --disk
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --soak 3600
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --capacity-case mixed session3 500
 dotnet run --project benchmarks/Squid.Benchmarks -c Release -- --capacity capacity.csv
 ```
+
+`--disk` は同じ32 MiB分の行を `Durable` と `Disk` で開き、主キー読み取りp99、GC後のヒープ量、再起動時間を比較します。[測定条件](docs/disk.md#測定結果と再現手順)も参照してください。
 
 単体版と3・5ノードの比較には `--capacity` を使います。既存ファイルを上書きしないため、出力先に新しいCSV名を指定します。既定では10種類の負荷と5構成を各3回実行し、毎回データと索引、複製版の要求履歴を再起動の前後で照合します。試しに1件だけ実行するには `--capacity-case mixed session3 500` で、3ノードのセッション方式に読み取り400件と更新100件を送ります。すべて同一マシン上の試験です。
 

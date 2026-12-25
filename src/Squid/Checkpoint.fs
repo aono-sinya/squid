@@ -19,7 +19,8 @@ module internal Checkpoint =
             for KeyValue(name, table) in tables do
                 writer.Write name
                 writer.Write(if table.IsBag then "bag" else "set")
-                writer.Write (table.Storage = Durable)
+                // Durable and Disk differ only in the runtime representation.
+                writer.Write (table.Storage <> Storage.Memory)
                 writer.Write table.Version
                 writer.Write table.KeyFormat
                 writer.Write table.RowFormat
@@ -40,16 +41,55 @@ module internal Checkpoint =
                     writer.Write format
                     if unique then writer.Write(tables[table].UniqueIndexes.Contains name))
 
+    // Online declarations are optional until published. Only the names in the
+    // saved contract select projections. Re-encode and compare every byte so
+    // required indexes, versions, codecs and uniqueness remain strict.
+    let private maximumSchemaLength (tables: Map<string, Definition>) =
+        tables
+        |> Map.map (fun _ t -> Map.fold (fun (d: Definition) name p -> d.Activate(name,p)) t t.Online)
+        |> schemaBytes |> Array.length
+
+    let resolveSchema (tables: Map<string, Definition>) (saved: byte[]) =
+        let incompatible () = Wal.invalid "Incompatible schema."
+        if saved = schemaBytes tables then tables
+        elif not (tables |> Map.exists (fun _ d -> not d.Online.IsEmpty)) ||
+             saved.Length > maximumSchemaLength tables then incompatible ()
+        else
+            let prefix = schemaBytes (tables |> Map.map (fun _ d -> { d with IndexContracts = Map.empty }))
+            if saved.Length <= prefix.Length || not (saved.AsSpan().StartsWith(prefix)) then incompatible ()
+            use fields = new BinaryReader(new MemoryStream(saved, false), Wal.utf8)
+            fields.BaseStream.Position <- int64 prefix.Length
+            try
+                if fields.ReadByte() <> 0uy then incompatible ()
+                let format = fields.ReadBytes 4
+                if format <> "SQI1"B && format <> "SQI2"B then incompatible ()
+                let mutable active = tables
+                for _ in 1..fields.ReadInt32() do
+                    let table, name = fields.ReadString(), fields.ReadString()
+                    fields.ReadInt32() |> ignore
+                    fields.ReadString() |> ignore
+                    if format = "SQI2"B then fields.ReadBoolean() |> ignore
+                    match active.TryFind table with
+                    | None -> incompatible ()
+                    | Some definition ->
+                        match definition.Online.TryFind name with
+                        | Some projection -> active <- active.Add(table, definition.Activate(name, projection))
+                        | None -> ()
+                if schemaBytes active <> saved then incompatible ()
+                active
+            with
+            | :? EndOfStreamException | :? FormatException | :? Text.DecoderFallbackException -> incompatible ()
+
     let private identity generation =
         Wal.bytes (fun writer ->
             writer.Write("SQD1"B)
             writer.Write(generation.Id.ToByteArray())
             writer.Write generation.Sequence)
 
-    let private durableRows (tables: Map<string, Definition>) (root: State.Rows) = seq {
-        for KeyValue(name, rows) in root do
-            if tables[name].Storage = Durable then
-                for KeyValue(key, row) in rows do
+    let private durableRows (tables: Map<string, Definition>) root = seq {
+        for KeyValue(name, definition) in tables do
+            if definition.Storage <> Storage.Memory then
+                for key, row in State.entries root name do
                     yield name, key, row
     }
 
@@ -80,19 +120,22 @@ module internal Checkpoint =
             | None -> Wal.invalid "Invalid snapshot deletion."
     }
 
-    let private readSnapshot directory generation tables checksum =
+    let private readSnapshot directory generation tables checksum (disks: Map<string,DiskTable>) =
         let mutable root : State.Rows = Map.empty
         for name, key, row in snapshotRows directory generation tables checksum do
-            let rows = Map.tryFind name root |> Option.defaultValue Map.empty
-            if rows.ContainsKey key then Wal.invalid "Duplicate snapshot key."
-            root <- root.Add(name, rows.Add(key, row))
-        root
+            match disks.TryFind name with
+            | Some disk -> disk.File.AddBase(key,row)
+            | None ->
+                let rows = State.rowsFor root name
+                if rows.ContainsKey key then Wal.invalid "Duplicate snapshot key."
+                root <- root.Add(name, rows.Add(key, row))
+        { State.empty with Rows = root; DiskTables = disks }
 
     let private readManifest fileName tables =
-        let schema = schemaBytes tables
         use file = File.OpenRead fileName
         // SQD1, generation ID, durable sequence, snapshot digest, schema, manifest digest.
-        if file.Length <> 28L + 32L + schema.LongLength + 32L then
+        let size = file.Length - 92L
+        if size < 0L || size > int64 (maximumSchemaLength tables) then
             Wal.invalid "Invalid manifest length or incompatible schema."
         use reader = new BinaryReader(file, Wal.utf8)
         let body = reader.ReadBytes(int file.Length - 32)
@@ -102,18 +145,30 @@ module internal Checkpoint =
         let generation = { Id = Guid(fields.ReadBytes 16); Sequence = fields.ReadInt64() }
         if generation.Sequence < 0L then Wal.invalid "Invalid checkpoint sequence."
         let checksum = fields.ReadBytes 32
-        if fields.ReadBytes schema.Length <> schema then Wal.invalid "Incompatible schema."
-        generation, checksum
+        let active = resolveSchema tables (fields.ReadBytes(int size))
+        generation, checksum, active
+
+    let private writeManifest temp generation checksum tables =
+        let body = Array.concat [identity generation; checksum; schemaBytes tables]
+        use file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+        Wal.writeSynced file [| body; SHA256.HashData body |]
+
+    // Secondary indexes are derived entirely from rows. Keep the current
+    // snapshot and WAL, replacing just the contract in the atomic manifest.
+    let publishIndex directory generation before after beforeSwitch =
+        let current, checksum, _ = readManifest (manifest directory) before
+        if current <> generation then Wal.invalid "Unexpected database generation."
+        let temp = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".pending")
+        writeManifest temp generation checksum after
+        beforeSwitch ()
+        File.Move(temp, manifest directory, true)
 
     // Prepare a complete new pair before changing the single authoritative pointer.
-    let publish directory tables sequence root beforeSwitch =
+    let publishWith directory tables sequence root (compacted: Map<string,DiskTable>) beforeSwitch =
         let generation = { Id = Guid.NewGuid(); Sequence = sequence }
         let checksum = writeSnapshot directory generation tables root
         let temp = path directory generation ".pending"
-        let body = Array.concat [identity generation; checksum; schemaBytes tables]
-        do
-            use file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-            Wal.writeSynced file [| body; SHA256.HashData body |]
+        writeManifest temp generation checksum tables
 
         let log = new FileStream(path directory generation ".wal", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)
         try
@@ -122,9 +177,17 @@ module internal Checkpoint =
             do
                 use reader = new BinaryReader(log, Wal.utf8, true)
                 verifyIdentity reader generation
-            if readManifest temp tables <> (generation, checksum) then Wal.invalid "Manifest verification failed."
+            let actual, digest, _ = readManifest temp tables
+            if actual <> generation || digest <> checksum then Wal.invalid "Manifest verification failed."
             let saved = snapshotRows directory generation tables checksum
-            if not (Seq.forall2 (=) saved (durableRows tables root)) then Wal.invalid "Snapshot verification failed."
+            let verify (name,key,row) expected =
+                if (name,key,row) <> expected then false
+                else
+                    match compacted.TryFind name with
+                    | Some disk -> disk.File.AddBase(key,row)
+                    | None -> ()
+                    true
+            if not (Seq.forall2 verify saved (durableRows tables root)) then Wal.invalid "Snapshot verification failed."
             beforeSwitch ()
             File.Move(temp, manifest directory, true)
             generation, log
@@ -132,25 +195,38 @@ module internal Checkpoint =
             log.Dispose()
             reraise ()
 
-    let load directory tables =
+    let publish directory tables sequence root beforeSwitch =
+        publishWith directory tables sequence root Map.empty beforeSwitch
+
+    let load directory tables cache =
         if File.Exists(manifest directory) then
-            let generation, checksum = readManifest (manifest directory) tables
-            let snapshot = readSnapshot directory generation tables checksum
-            let log = new FileStream(path directory generation ".wal", FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            let generation, checksum, tables = readManifest (manifest directory) tables
+            let disks = DiskTables.create directory cache tables
             try
-                use reader = new BinaryReader(log, Wal.utf8, true)
-                verifyIdentity reader generation
-                let root, sequence = Wal.replay log tables generation.Sequence snapshot
-                generation, log, root, sequence
+                let snapshot = readSnapshot directory generation tables checksum disks
+                let log = new FileStream(path directory generation ".wal", FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                try
+                    use reader = new BinaryReader(log, Wal.utf8, true)
+                    verifyIdentity reader generation
+                    let root, sequence = Wal.replay log tables generation.Sequence snapshot
+                    generation, log, root, sequence, tables
+                with _ ->
+                    log.Dispose()
+                    reraise ()
             with _ ->
-                log.Dispose()
+                DiskTables.release disks
                 reraise ()
         else
             if Directory.EnumerateFileSystemEntries(directory)
                |> Seq.exists (fun file -> Path.GetFileName(file) <> "squid.lock") then
                 Wal.invalid "Missing manifest. Use an empty directory for a new database."
-            let generation, log = publish directory tables 0L Map.empty ignore
-            generation, log, Map.empty, 0L
+            let generation, log = publish directory tables 0L State.empty ignore
+            try
+                let disks = DiskTables.create directory cache tables
+                generation, log, { State.empty with DiskTables = disks }, 0L, tables
+            with _ ->
+                log.Dispose()
+                reraise ()
 
     // Only remove files from the generation we actually opened, never unrelated files.
     let retire directory generation =

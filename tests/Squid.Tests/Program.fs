@@ -13,6 +13,8 @@ do ()
 [<EntryPoint>]
 let main args =
     match args with
+    | [| "--interrupt-disk"; directory; point |] -> DiskTests.interrupt directory point
+    | [| "--interrupt-index"; directory; point |] -> OnlineIndexTests.interrupt directory point
     | [| "--interrupt-group"; directory; point |] -> GroupCommitTests.interrupt directory point
     | [| "--interrupt-migration"; work; output |] -> MigrationTests.interrupt work output
     | [| "--replica"; directory; ports; index |] ->

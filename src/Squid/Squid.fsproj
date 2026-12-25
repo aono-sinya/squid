@@ -5,8 +5,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Schema.fs" />
+    <Compile Include="Disk.fs" />
     <Compile Include="State.fs" />
     <Compile Include="Transaction.fs" />
+    <Compile Include="OnlineIndex.fs" />
     <Compile Include="Changes.fs" />
     <Compile Include="Outbox.fs" />
     <Compile Include="Cursor.fs" />

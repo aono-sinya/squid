@@ -1,8 +1,8 @@
 # Squid の開発計画 — Phase 5 以降
 
-**Phase 18 実測済み。** [復旧訓練と要求の照合](recovery.md)に続き、[単体版と複製版の性能・容量](capacity.md)をローカルで計測した。独立した3ホストでの試験は未実施で、[SSHでの実行手順](drill.md#3-独立したホストで実行する場合)を残した。
+**Phase 21 実装済み。** 複製版に[テナント単位の分割配置](partitions.md)を追加した。独立した3ホストでの試験は未実施で、[SSHでの実行手順](drill.md#3-独立したホストで実行する場合)を残した。
 
-[Phase 14〜21の計画](roadmap-14.md)では、19〜21の拡張を業務の目標と実測した制約に応じて選ぶ。
+[Phase 14〜21の計画と実装結果](roadmap-14.md)には、単体版の[オンライン索引構築](online-index.md)と[ディスク主体の表](disk.md)もまとめた。
 
 対象は [現在の設計](design.md) と Erlang/OTP 29 系の Mnesia。F# のアプリケーションで在庫・予約のような複数行の整合性が必要な処理を長期運用する想定で優先順位を付けた。実装済みのAPIは [README](../README.md) を参照。
 
@@ -34,12 +34,12 @@ Squid は型付きの `set` と `bag`、主キーと二次索引の範囲検索�
 | --- | --- | --- |
 | [テーブル種別](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `set`、`ordered_set`、`bag` | `set` は同じキーへの書き込みで置換。`bag` は同じキーの異なる行を保持 | 範囲検索と順序を保つキー形式を提供。専用の `ordered_set` 型はない |
 | [検索と走査](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) の `match_object`、継続付き `select`、QLC | 絞り込み、射影、集計、期限付きカーソルを提供。検索条件の最適化や結合計画はない | 汎用クエリ言語は保留 |
-| [索引管理](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) の実行中の追加・削除 | DBを開く前に二次索引を登録し、復旧後に再構築する。版付きの定義は移行時に検証 | 停止時間が制約ならPhase 19で検討 |
+| [索引管理](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) の実行中の追加・削除 | 単体版は稼働中に版付きの非一意二次索引を追加できる | 一意制約、索引削除、複製版の変更には移行を使う |
 | [スキーマ操作](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) のテーブル作成・削除、`transform_table` | 起動時に固定。バックアップを介して別の保存先へ型付きで変換できる | 稼働中の変更は今後の検討対象 |
 | [トランザクション](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) の二相ロック、再試行、入れ子 | 単体は更新を直列化し、読み取りはスナップショットを参照。セーブポイントで部分的な取り消しが可能 | 独立したトランザクションの再入は禁止。単一ライターを維持して一括同期を追加 |
 | [dirty 操作と原子的カウンター](https://www.erlang.org/doc/apps/mnesia/mnesia_chap4.html) | `UpdateIf` と `Increment` を通常の確定経路で実行する | Raft を迂回する書き込みは採用しない |
-| [保存方式](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `ram_copies`、`disc_copies`、`disc_only_copies` | 単体は `Memory` と `Durable`。両方の同時更新は拒否。複製版は全表 `Durable`。どちらも全行をメモリに保持 | 混在更新の制約は維持。容量が制約ならPhase 20で検討 |
-| [配置と分割](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のテーブル別レプリカ、`local_content`、フラグメント | DB全体を1つのRaftグループで複製。ノード固有表や分割配置はない | DB単位の構成変更は実装済み。業務単位の分割はPhase 21の候補 |
+| [保存方式](https://www.erlang.org/doc/apps/mnesia/mnesia_chap3.html) の `ram_copies`、`disc_copies`、`disc_only_copies` | 単体は `Memory`、`Durable` と主キー操作向けの [`Disk`](disk.md)。複製版は全表 `Durable` | `Durable` と `Disk` は同時更新可能。`Memory` との同時更新は拒否 |
+| [配置と分割](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のテーブル別レプリカ、`local_content`、フラグメント | 通常のDBは1つのRaftグループで複製。専用APIで[テナント別の配置と移動](partitions.md)に対応 | 表ごとのレプリカ設定、ノード固有表、任意の表の自動分割は未対応 |
 | [位置透過性](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) と [表ごとの majority 設定](https://www.erlang.org/doc/apps/mnesia/mnesia.html) | `ClusterClient` がリーダーを探索する。複製版では更新・最新読み取りに過半数が必要 | 過半数の要件は維持 |
 | [イベント購読](https://www.erlang.org/doc/apps/mnesia/mnesia_chap5.html) のシステム・表・アクティビティ通知 | テーブルの変更通知と、業務イベントの永続的な送信待ちを提供 | [システムイベント](diagnostics.md)に対応。トランザクション単位の購読は保留 |
 | [管理情報](https://www.erlang.org/doc/apps/mnesia/mnesia_chap7.html) の `system_info`、`table_info` | `db.Status` と `node.LocalStatus` で表別件数、単体のWAL長、複製版の要求履歴などを取得できる | [単体の診断](../README.md#自動実行の設定と状態確認)と[複製版の診断](cluster.md#受付制御と状態確認) |
@@ -154,7 +154,7 @@ Windows、.NET 10、Release、ローカルTCPの3ノードと単体版を同一�
 | 計測で判明した制約 | 次の実験 | 採用判断 |
 | --- | --- | --- |
 | ログ同期が更新遅延の大半を占める | 単体版の複数トランザクションをまとめて同期する | 採用。[障害試験](../tests/Squid.Tests/GroupCommitTests.fs)で成功応答後の復旧と同期失敗時の動作を確認 |
-| 全行・索引がメモリに収まらない | ディスク主体の表とキャッシュを試作する | 容量、復旧時間、読み取り遅延が運用目標を満たす |
+| 全行・索引がメモリに収まらない | [ディスク主体の表](disk.md)を単体版の主キー操作向けに実装 | 容量、復旧時間、読み取り遅延を運用目標と比較する |
 | 単一ライターの処理能力を超える | 独立した業務単位で複数のRaftグループに分ける | 原子更新が同一グループに収まる。跨ぐ場合は分散トランザクションを別途設計する |
 | ノード固有の一時データが必要 | ローカル表を別DBとして併用する | 複製表との原子更新が不要で、再起動・移動時の扱いが明確である |
 

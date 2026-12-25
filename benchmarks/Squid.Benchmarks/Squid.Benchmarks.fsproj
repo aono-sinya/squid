@@ -9,6 +9,7 @@
     <ProjectReference Include="../../src/Squid.Cluster/Squid.Cluster.fsproj" />
     <Compile Include="Soak.fs" />
     <Compile Include="Capacity.fs" />
+    <Compile Include="DiskBench.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

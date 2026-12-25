@@ -10,18 +10,24 @@ type private StagedCommit =
       Resolve: bool -> unit }
 
 type internal Database(owner: obj, tables: Map<string, Definition>, options: DatabaseOptions, store: Store option, initialRoot: State.Root) =
+    let mutable tables = tables
     let mutable root = initialRoot
     let cursors = CursorPool(owner, tables, options.Cursors)
     let notifications = ChangeHub()
     let events = SystemHub<DatabaseEvent>()
     let mutable durability = store |> Option.map _.Status
     let mutable finalCounts = None
+    let diskCache =
+        if initialRoot.DiskTables.IsEmpty then None else store |> Option.map _.Cache
     let counts (snapshot: State.Root) =
-        tables |> Map.map (fun name _ -> (State.rowsFor snapshot.Rows name).Count)
+        tables |> Map.map (fun name _ -> State.count snapshot name)
     let gate = obj()
     let mutable closed = false
     let mutable fault = None
     let mutable readers = 0
+    let mutable building : IndexBuild option = None
+    let shutdown = new CancellationTokenSource()
+    let lifetime = shutdown.Token
     let readersDrained = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     let queue =
         Channel.CreateBounded<unit -> unit>(
@@ -29,10 +35,11 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
 
     let stop () =
         lock gate (fun () ->
+            if not closed then shutdown.Cancel()
             closed <- true
             cursors.Close()
             queue.Writer.TryComplete() |> ignore
-            if readers = 0 then readersDrained.TrySetResult() |> ignore)
+            if readers = 0 && building.IsNone then readersDrained.TrySetResult() |> ignore)
 
     let failStorage (ex: exn) =
         let error = StorageError ex.Message
@@ -55,8 +62,12 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
         | Some disk ->
             clearDeadline ()
             try
-                disk.Checkpoint (Volatile.Read(&root)).Rows automatic
-                lock gate (fun () -> durability <- Some disk.Status)
+                let previous = Volatile.Read(&root)
+                let next = disk.Checkpoint previous automatic
+                lock gate (fun () ->
+                    durability <- Some disk.Status
+                    Volatile.Write(&root,next))
+                DiskTables.release previous.DiskTables
                 Ok ()
             with ex ->
                 let cause = if automatic then IO.IOException($"Automatic checkpoint: {ex.Message}", ex) :> exn else ex
@@ -124,7 +135,10 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
         // The channel is closed and all accepted writes have completed.
         notifications.Close()
         do! readersDrained.Task
-        let last = counts (Volatile.Read(&root))
+        shutdown.Dispose()
+        let final = Volatile.Read(&root)
+        let last = counts final
+        DiskTables.release final.DiskTables
         try closeStore ()
         finally
             lock gate (fun () ->
@@ -162,15 +176,25 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
         | Some error -> reject error
         | None -> operation ()
 
+    // Start-of-scan and committed row publication share this lock. A staged
+    // or aborted write must never enter the builder's change set.
+    let publish changes after position =
+        lock gate (fun () ->
+            building |> Option.iter (fun job -> job.Record changes)
+            position |> Option.iter (fun d -> durability <- Some d)
+            Volatile.Write(&root, after))
+
     let stage (disk: Store) before changes after value complete =
         let prepared =
-            try Ok (disk.Prepare changes)
+            try
+                let frame = disk.Prepare changes
+                Ok (frame, State.spill after changes)
             with ex -> Error (StorageError ex.Message)
         match prepared with
         | Error error ->
             // A preparation failure is definite. Earlier writes still need their sync.
             complete (afterFlush (Failed >> Error) (fun () -> Error (Failed error)))
-        | Ok frame ->
+        | Ok (frame, after) ->
             let status =
                 try
                     let started = Metrics.start Metrics.append
@@ -184,15 +208,12 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
             match status with
             | None -> complete (Error CommitUnknown)
             | Some position ->
-                let publish synced =
+                let resolveCommit synced =
                     if not synced then complete (Error CommitUnknown)
                     else
-                        notifications.Commit(before, changes, fun () ->
-                            lock gate (fun () ->
-                                durability <- Some position
-                                Volatile.Write(&root, after)))
+                        notifications.Commit(before, changes, fun () -> publish changes after (Some position))
                         complete (Ok value)
-                staged.Add { After = after; Resolve = publish }
+                staged.Add { After = after; Resolve = resolveCommit }
                 // Bound retained deltas even for large transactions.
                 if staged.Count >= options.MaxGroupCommitSize ||
                    position.WalBytes - durability.Value.WalBytes >= 1024L * 1024L ||
@@ -214,15 +235,86 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
         | Ok (Ok value, changes, after) ->
             let writes mode = changes |> Map.exists (fun (name, _) _ -> tables[name].Storage = mode)
             match store with
-            | Some disk when writes Durable ->
+            | Some disk when writes Durable || writes Disk ->
                 if writes Storage.Memory then finish (Error (Failed MixedStorage))
                 else stage disk before changes after value complete
             | _ ->
                 complete (afterFlush (Failed >> Error) (fun () ->
-                    notifications.Commit(before, changes, fun () -> Volatile.Write(&root, after))
+                    notifications.Commit(before, changes, fun () -> publish changes after None)
                     Ok value))
 
+    // Run in the writer after flushing any group. Hand large deltas back to
+    // the builder. The final writer turn touches at most 64 distinct keys.
+    let advance (job: IndexBuild) (token: CancellationToken) =
+        token.ThrowIfCancellationRequested()
+        let current = Volatile.Read(&root)
+        let delta = job.Detach current
+        if delta.Keys.Count > 64 then Ok (Some delta)
+        else
+            match job.CatchUp delta with
+            | Error error -> Error error
+            | Ok () ->
+                let next, active = job.Publish(current, tables)
+                token.ThrowIfCancellationRequested()
+                // Once the manifest switch starts, finish the publication
+                // even if the caller cancels. An I/O error stops the DB.
+                try
+                    store |> Option.iter (fun disk -> disk.PublishIndex active)
+                    lock gate (fun () ->
+                        tables <- active
+                        Volatile.Write(&root, next))
+                    Ok None
+                with ex -> Error (failStorage ex)
+
+    let build (index: SecondaryIndex<'K,'R,'V>) (cancellation: CancellationToken) = task {
+        use linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime, cancellation)
+        let token = linked.Token
+        let start =
+            lock gate (fun () ->
+                match Session.CheckEntry() with
+                | Error e -> Error e
+                | Ok () when closed -> Error Closed
+                | Ok () when isNull (box index) || not (obj.ReferenceEquals(owner, index.Table.Owner)) -> Error InvalidTable
+                | Ok () ->
+                    cancellation.ThrowIfCancellationRequested()
+                    let table = index.Table.Name
+                    match index.Online with
+                    | None -> Error (InvalidUsage "Expected an index declared by DefineOnlineIndex.")
+                    | Some _ when tables[table].Indexes.ContainsKey index.Name -> Ok None
+                    | Some _ when building.IsSome -> Error Busy
+                    | Some projection ->
+                        let job = IndexBuild(owner, tables, table, index.Name, projection, token)
+                        building <- Some job
+                        Ok (Some (job, State.rowsFor (Volatile.Read(&root)).Rows table)))
+        match start with
+        | Error error -> return Error error
+        | Ok None -> return Ok ()
+        | Ok (Some (job, rows)) ->
+            try
+                try
+                    let! initial = Task.Run(fun () -> job.Scan rows)
+                    let mutable result = initial
+                    let mutable finished = false
+                    while Result.isOk result && not finished do
+                        token.ThrowIfCancellationRequested()
+                        let! step = submit Error (fun complete -> complete (afterFlush Error (fun () -> advance job token)))
+                        match step with
+                        | Error Busy -> do! Task.Delay(1,token)
+                        | Error e -> result <- Error e
+                        | Ok None -> finished <- true
+                        | Ok (Some delta) -> result <- job.CatchUp delta
+                    return result
+                with :? OperationCanceledException when lifetime.IsCancellationRequested -> return Error Closed
+            finally
+                lock gate (fun () ->
+                    building <- None
+                    if closed && readers = 0 then readersDrained.TrySetResult() |> ignore)
+    }
+
     interface IDatabase with
+        member _.BuildIndexAsync(index, cancellationToken) =
+            build index (defaultArg cancellationToken CancellationToken.None)
+
         member _.SubscribeSystem(capacity) =
             if lock gate (fun () -> closed) then Error Closed
             else events.Subscribe capacity
@@ -239,15 +331,18 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
                     | _ when closed -> Error Closed
                     | _, Some disk, Some d ->
                         let snapshot : Archive.Snapshot =
-                            { Rows = (Volatile.Read(&root)).Rows; Receipts = Map.empty; Sessions = Map.empty; Cluster = None
+                            { Root = Volatile.Read(&root); Receipts = Map.empty; Sessions = Map.empty; Cluster = None
                               Position = d.Sequence; Utc = DateTimeOffset.UtcNow
                               Started = Diagnostics.Stopwatch.GetTimestamp() }
-                        Ok (disk.Directory, snapshot)
+                        DiskTables.pin snapshot.Root.DiskTables
+                        Ok (disk.Directory, tables, snapshot)
                     | _ -> Error (InvalidUsage "Backup requires a persistent database."))
             match captured with
             | Error error -> Task.FromResult(Error error)
-            | Ok (source, snapshot) ->
-                Archive.export source tables snapshot directory (defaultArg options BackupOptions.Default)
+            | Ok (source, tables, snapshot) -> task {
+                try return! Archive.export source tables snapshot directory (defaultArg options BackupOptions.Default)
+                finally DiskTables.release snapshot.Root.DiskTables
+              }
 
         member _.Status =
             let state, snapshot, last, progress, pending, active =
@@ -265,6 +360,7 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
               PendingWrites = pending
               QueueCapacity = options.QueueCapacity
               ActiveCursors = cursors.Count
+              DiskCache = diskCache |> Option.map _.Status
               ActiveReaders = active }
 
         member _.OpenCursor(table, bounds) =
@@ -279,17 +375,23 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
             | Ok () ->
                 let accepted =
                     lock gate (fun () ->
-                        if not closed then readers <- readers + 1
-                        not closed)
-                if not accepted then Error Closed
-                else
+                        if closed then None
+                        else
+                            let snapshot = Volatile.Read(&root)
+                            DiskTables.pin snapshot.DiskTables
+                            readers <- readers + 1
+                            Some (tables,snapshot))
+                match accepted with
+                | None -> Error Closed
+                | Some (definitions,snapshot) ->
                     try
-                        let session = Session(owner, tables, Volatile.Read(&root))
+                        let session = Session(owner, definitions, snapshot)
                         session.Run(fun () -> callback session.ReadView) |> Result.map (fun (value, _, _) -> value)
                     finally
+                        DiskTables.release snapshot.DiskTables
                         lock gate (fun () ->
                             readers <- readers - 1
-                            if closed && readers = 0 then readersDrained.TrySetResult() |> ignore)
+                            if closed && readers = 0 && building.IsNone then readersDrained.TrySetResult() |> ignore)
 
         member _.Transact(callback) =
             submit (Failed >> Error) (execute callback)
@@ -307,6 +409,7 @@ type internal Database(owner: obj, tables: Map<string, Definition>, options: Dat
 [<RequireQualifiedAccess>]
 module Db =
     let private validate (options: DatabaseOptions) =
+        if options.DiskCacheBytes < 0L then invalidArg "options" "Disk cache capacity cannot be negative."
         if options.QueueCapacity < 1 then invalidArg "options" "Expected a positive queue capacity."
         if options.MaxGroupCommitSize < 1 then invalidArg "options" "Expected a positive group commit size."
         CursorPool.Validate options.Cursors
@@ -315,13 +418,13 @@ module Db =
     let restoreAsync (schema: Schema) source destination =
         let _, tables = schema.Freeze(false)
         Task.Run(fun () ->
-            let saved = Archive.read tables source CancellationToken.None
-            if saved.Info.SourceClusterId.IsSome then
-                Wal.invalid "Use Cluster.restoreAsync to retain committed requests."
-            Archive.publish source destination CancellationToken.None (fun stage ->
-                let _, log = Checkpoint.publish stage tables saved.Info.Position saved.Root.Rows ignore
-                log.Dispose()
-                saved.Info))
+            Archive.withVerified tables source CancellationToken.None (fun saved ->
+                if saved.Info.SourceClusterId.IsSome then
+                    Wal.invalid "Use Cluster.restoreAsync to retain committed requests."
+                Archive.publish source destination CancellationToken.None (fun stage ->
+                    let _, log = Checkpoint.publish stage saved.Tables saved.Info.Position saved.Root ignore
+                    log.Dispose()
+                    saved.Info)))
 
     let openMemoryWithOptions (options: DatabaseOptions) (schema: Schema) : IDatabase =
         validate options
@@ -343,11 +446,12 @@ module Db =
             invalidArg "options" "Checkpoint interval must be between 1 and 4294967294 milliseconds."
         let owner, tables = schema.Freeze(false)
         Task.Run(fun () ->
-            let store, rows = Store.Open(directory, tables, observe)
+            let store, recovered, tables = Store.Open(directory, tables, options.DiskCacheBytes, observe)
             try
-                let root = State.rebuild tables rows
+                let root = { State.rebuild tables recovered.Rows with DiskTables = recovered.DiskTables }
                 Database(owner, tables, options, Some store, root) :> IDatabase
             with _ ->
+                DiskTables.release recovered.DiskTables
                 store.Close()
                 reraise ())
 

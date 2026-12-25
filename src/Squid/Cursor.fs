@@ -96,9 +96,10 @@ type internal CursorPool(owner, tables, options: CursorOptions) =
         | Error error -> Error error
         | Ok () when lock gate (fun () -> closed) -> Error Closed
         | Ok () when isNull (box table) || not (obj.ReferenceEquals(owner, table.Owner)) -> Error InvalidTable
+        | Ok () when table.Storage = Disk -> Error (InvalidUsage "Disk does not support cursors.")
         | Ok () ->
             let session = Session(owner, tables, snapshot)
-            match session.Run query with
+            match session.Run(fun () -> query session) with
             | Error (CallbackFailed ex) -> Error (CodecError ex.Message)
             | Error error -> Error error
             | Ok (rows, _, _) -> register table.RowCodec rows
@@ -109,11 +110,13 @@ type internal CursorPool(owner, tables, options: CursorOptions) =
             invalidArg "options" "Cursor lifetime must be between 1 and 4294967294 milliseconds."
 
     member _.Open(snapshot, table, bounds) =
-        capture snapshot table (fun () -> State.range snapshot table bounds)
+        capture snapshot table (fun _ -> State.range snapshot table bounds)
 
     member _.OpenIndex(snapshot, index: SecondaryIndex<'K,'R,'V>, bounds) =
         if isNull (box index) then Error InvalidTable
-        else capture snapshot index.Table (fun () -> State.indexRange snapshot index bounds)
+        else capture snapshot index.Table (fun session ->
+            session.CheckIndex index
+            State.indexRange snapshot index bounds)
 
     member _.Count = lock gate (fun () -> positions.Count)
 

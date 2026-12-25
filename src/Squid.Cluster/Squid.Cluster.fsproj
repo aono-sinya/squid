@@ -11,6 +11,9 @@
     <Compile Include="Cluster.fs" />
     <Compile Include="ClientRouting.fs" />
     <Compile Include="Client.fs" />
+    <Compile Include="PartitionProtocol.fs" />
+    <Compile Include="Partitions.fs" />
+    <Compile Include="PartitionClient.fs" />
     <Compile Include="PeerTls.fs" />
     <InternalsVisibleTo Include="Squid.Tests" />
   </ItemGroup>

@@ -54,11 +54,12 @@ module internal State =
     type Indexes = Map<string * string, Ordered<Set<byte[]>>>
     type Root =
         { Rows: Rows
+          DiskTables: Map<string, DiskTable>
           OrderedRows: Map<string, Ordered<byte[]>>
           Indexes: Indexes
           Conflicts: Set<string * string * byte[]> }
 
-    let empty = { Rows = Map.empty; OrderedRows = Map.empty; Indexes = Map.empty; Conflicts = Set.empty }
+    let empty = { Rows = Map.empty; DiskTables = Map.empty; OrderedRows = Map.empty; Indexes = Map.empty; Conflicts = Set.empty }
 
     // One entry per touched key. None is a deletion, distinct from an untouched key.
     type ChangeSet = Map<string * byte[], byte[] option>
@@ -66,12 +67,49 @@ module internal State =
     let rowsFor (rows: Rows) table =
         Map.tryFind table rows |> Option.defaultValue Map.empty
 
+    let count root table =
+        match root.DiskTables.TryFind table with
+        | Some disk -> disk.Count
+        | None -> (rowsFor root.Rows table).Count
+
+    let entries root table =
+        match root.DiskTables.TryFind table with
+        | Some disk -> disk.Entries
+        | None -> Map.toSeq (rowsFor root.Rows table)
+
+    let tryGet root table key =
+        match root.DiskTables.TryFind table with
+        | Some disk -> disk.TryGet key
+        | None -> (rowsFor root.Rows table).TryFind key
+
     let private editRows (rows: Rows) (table, key) value =
         let updated = (rowsFor rows table).Change(key, fun _ -> value)
         if updated.IsEmpty then rows.Remove table else rows.Add(table, updated)
 
-    // Replay only the primary rows. Rebuild indexes once from the final live set.
-    let apply (rows: Rows) (changes: ChangeSet) = Map.fold editRows rows changes
+    // During a callback, values live only in the transaction's private root.
+    // Spill only the final accepted values, before the WAL frame is staged.
+    let spill root (changes: ChangeSet) =
+        if root.DiskTables.IsEmpty then root
+        else
+            let mutable disks = root.DiskTables
+            for KeyValue((table,key),value) in changes do
+                match disks.TryFind table, value with
+                | Some disk, Some row ->
+                    let cell = Stored (disk.File.Append row)
+                    disks <- disks.Add(table,{ disk with Delta = disk.Delta.Add(key,Some cell) })
+                | _ -> ()
+            { root with DiskTables = disks }
+
+    // Replay only the primary rows. Rebuild secondary indexes once.
+    let apply root (changes: ChangeSet) =
+        let mutable rows, disks = root.Rows, root.DiskTables
+        for KeyValue((table,key),value) in changes do
+            match disks.TryFind table with
+            | Some disk ->
+                let cell = value |> Option.map (disk.File.Append >> Stored)
+                disks <- disks.Add(table,disk.Change(key,cell))
+            | None -> rows <- editRows rows (table,key) value
+        { root with Rows = rows; DiskTables = disks }
 
     let orderedRows root table =
         root.OrderedRows.TryFind table |> Option.defaultWith (fun () -> Ordered.empty)
@@ -79,15 +117,18 @@ module internal State =
     let private indexFor root bucket =
         root.Indexes.TryFind bucket |> Option.defaultWith (fun () -> Ordered.empty)
 
-    let private editIndex root unique (table, name) value key add =
-        let bucket = table, name
-        let tree = indexFor root bucket
+    let editBucket (tree: Ordered<Set<byte[]>>) value key add =
         let keys = Ordered.tryFind value tree |> Option.defaultValue Set.empty
         let updated = if add then keys.Add key else keys.Remove key
         let next = Ordered.replace value (if updated.IsEmpty then None else Some updated) tree
+        next, updated.Count
+
+    let private editIndex root unique (table, name) value key add =
+        let bucket = table, name
+        let next, count = editBucket (indexFor root bucket) value key add
         let conflicts =
             if not unique then root.Conflicts
-            elif updated.Count > 1 then root.Conflicts.Add(table, name, value)
+            elif count > 1 then root.Conflicts.Add(table, name, value)
             else root.Conflicts.Remove(table, name, value)
         { root with Indexes = root.Indexes.Add(bucket, next); Conflicts = conflicts }
 
@@ -101,6 +142,9 @@ module internal State =
         let mutable root = { empty with Rows = rows }
         for KeyValue(table, definition) in tables do
             let ordered = Ordered.empty<byte[]>.ToBuilder()
+            // An empty tree is a published index too, including after WAL replay.
+            for name in definition.Indexes.Keys do
+                root <- { root with Indexes = root.Indexes.Add((table,name), Ordered.empty) }
             for KeyValue(key, row) in rowsFor rows table do
                 if definition.IsBag then definition.Validate key row
                 ordered.Add(struct (key,row)) |> ignore
@@ -109,7 +153,7 @@ module internal State =
             root <- { root with OrderedRows = root.OrderedRows.Add(table,ordered.ToImmutable()) }
         validate root
 
-    let update root (definition: Definition) table key value =
+    let private updateMemory root (definition: Definition) table key value =
         if definition.IsBag then value |> Option.iter (definition.Validate key)
         let mutable next = root
         if not definition.Indexes.IsEmpty then
@@ -128,6 +172,13 @@ module internal State =
         let ordered = orderedRows root table |> Ordered.replace key value
         { next with Rows = editRows root.Rows (table, key) value
                     OrderedRows = root.OrderedRows.Add(table,ordered) }
+
+    let update root definition table key value =
+        match root.DiskTables.TryFind table with
+        | Some disk ->
+            let changed = disk.Change(key,Option.map Pending value)
+            { root with DiskTables = root.DiskTables.Add(table,changed) }
+        | None -> updateMemory root definition table key value
 
     let find root table name encoded =
         let rows = rowsFor root.Rows table

@@ -46,4 +46,4 @@ dotnet fsi samples/Queries.fsx
 
 トランザクション途中では一時的な重複を許すため、2行の値を1回のトランザクションで交換できます。成功を返す時点で重複が残ると単体版は `Failed (UniqueViolation(table, index))`、複製版は `LocalError (UniqueViolation(table, index))` になります。行と索引を公開せず、WALやRaftログに変更を書き込みません。複製版の要求履歴にも残りません。業務上の拒否として結果を記録したい場合はコマンド側で事前に `Find` し、理由を付けて `Error` を返します。
 
-既存の永続データに一意索引を追加する場合は `MigrationPlan.ValidateAsync` で重複を調べます。競合した行は `MigrationIssue.UniqueViolation(table, index, ordinal)` で報告されます。稼働中の索引追加には対応していません。
+既存の永続データに一意索引を追加する場合は `MigrationPlan.ValidateAsync` で重複を調べます。競合した行は `MigrationIssue.UniqueViolation(table, index, ordinal)` で報告されます。稼働中の追加は単体版の[非一意二次索引](online-index.md)に限ります。

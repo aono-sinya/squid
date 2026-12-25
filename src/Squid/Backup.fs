@@ -89,7 +89,7 @@ module internal History =
 
 module internal Archive =
     type Snapshot =
-        { Rows: State.Rows
+        { Root: State.Root
           Receipts: Map<Guid, Receipt>
           Sessions: Map<Guid, RequestSession>
           Cluster: (Guid * string * string) option
@@ -99,6 +99,7 @@ module internal Archive =
 
     type Verified =
         { Info: BackupInfo
+          Tables: Map<string, Definition>
           ManifestHash: byte[]
           Root: State.Root
           Receipts: Map<Guid, Receipt>
@@ -106,10 +107,10 @@ module internal Archive =
           Formats: (string * string) option }
 
     let private durable (tables: Map<string, Definition>) =
-        tables |> Map.filter (fun _ t -> t.Storage = Durable)
+        tables |> Map.filter (fun _ t -> t.Storage <> Storage.Memory)
 
-    let private counts tables rows =
-        durable tables |> Map.map (fun name _ -> (State.rowsFor rows name).Count)
+    let private counts tables root =
+        durable tables |> Map.map (fun name _ -> State.count root name)
 
     let private part directory (index: int) = Path.Combine(directory, $"part-{index:D8}.bin")
     let private manifest directory = Path.Combine(directory, "backup.manifest")
@@ -148,9 +149,9 @@ module internal Archive =
         let mutable peak = GC.GetTotalMemory(false)
         let hashes = ResizeArray<byte[]>()
         let records = seq {
-            for KeyValue(name, rows) in snapshot.Rows do
-                if tables[name].Storage = Durable then
-                    for KeyValue(key, row) in rows do
+            for KeyValue(name, definition) in tables do
+                if definition.Storage <> Storage.Memory then
+                    for key, row in State.entries snapshot.Root name do
                         yield fun (w: BinaryWriter) ->
                             w.Write 1uy
                             Wal.writeChange w name key (Some row)
@@ -198,7 +199,7 @@ module internal Archive =
         let info =
             { SourceClusterId = snapshot.Cluster |> Option.map (fun (id, _, _) -> id)
               Position = snapshot.Position; CapturedAtUtc = snapshot.Utc
-              TableRows = counts tables snapshot.Rows
+              TableRows = counts tables snapshot.Root
               SessionCount = snapshot.Sessions.Count
               ReceiptCount = snapshot.Receipts.Count + History.count snapshot.Sessions; PartCount = hashes.Count }
         info, max peak (GC.GetTotalMemory(false))
@@ -219,7 +220,6 @@ module internal Archive =
             | ex -> Error (StorageError ex.Message)), options.CancellationToken)
 
     let private readManifest tables directory =
-        let schema = Checkpoint.schemaBytes (durable tables)
         use file = File.OpenRead(manifest directory)
         if file.Length < 32L || file.Length > 64L * 1024L * 1024L + 32L then Wal.invalid "Invalid manifest length."
         use reader = new BinaryReader(file, Wal.utf8)
@@ -231,8 +231,11 @@ module internal Archive =
         if version <> "SQB1"B && version <> "SQB2"B then Wal.invalid "Unsupported backup format."
         let position = fields.ReadInt64()
         let utc = DateTimeOffset(fields.ReadInt64(), TimeSpan.Zero)
-        if position < 0L || fields.ReadInt32() <> schema.Length || fields.ReadBytes schema.Length <> schema then
+        let size = fields.ReadInt32()
+        if position < 0L || size < 0 || int64 size > fields.BaseStream.Length - fields.BaseStream.Position then
             Wal.invalid "Incompatible durable schema or invalid position."
+        let resolved = Checkpoint.resolveSchema (durable tables) (fields.ReadBytes size)
+        let active = tables |> Map.map (fun name table -> defaultArg (resolved.TryFind name) table)
         let id = Guid(fields.ReadBytes 16)
         let source, formats =
             if id = Guid.Empty then None, None
@@ -243,13 +246,13 @@ module internal Archive =
         let info =
             { SourceClusterId = source; Position = position; CapturedAtUtc = utc
               TableRows = Map.empty; ReceiptCount = 0; SessionCount = 0; PartCount = count }
-        info, digest, formats, version = "SQB2"B, Array.init count (fun _ -> fields.ReadBytes 32)
+        info, digest, formats, version = "SQB2"B, Array.init count (fun _ -> fields.ReadBytes 32), active
 
     // Verify and reconstruct from the same open files. Restore never reopens
     // previously checked parts to copy unchecked bytes into a new database.
-    let private readCore validate tables directory (token: CancellationToken) =
+    let private readCore validate (disks: Map<string,DiskTable>) tables directory (token: CancellationToken) =
         token.ThrowIfCancellationRequested()
-        let info, digest, formats, hasSessions, hashes = readManifest tables directory
+        let info, digest, formats, hasSessions, hashes, tables = readManifest tables directory
         if Directory.EnumerateFiles(directory, "part-*.bin") |> Seq.length <> hashes.Length then
             Wal.invalid "Missing or unexpected backup part."
         let mutable rows : State.Rows = Map.empty
@@ -266,11 +269,15 @@ module internal Archive =
                 match reader.ReadByte() with
                 | 1uy ->
                     let (name, key), value = Wal.readChange reader tables
-                    let current = State.rowsFor rows name
                     match value with
-                    | Some row when not (current.ContainsKey key) ->
+                    | Some row ->
                         if validate then tables[name].Validate key row
-                        rows <- rows.Add(name, current.Add(key, row))
+                        match disks.TryFind name with
+                        | Some disk -> disk.File.AddBase(key,row)
+                        | None ->
+                            let current = State.rowsFor rows name
+                            if current.ContainsKey key then Wal.invalid "Duplicate key or deletion in backup."
+                            rows <- rows.Add(name, current.Add(key, row))
                     | _ -> Wal.invalid "Duplicate key or deletion in backup."
                 | 2uy when formats.IsSome ->
                     let id, receipt = Receipt.read reader
@@ -280,20 +287,29 @@ module internal Archive =
                     sessions <- History.read tag reader sessions
                 | _ -> Wal.invalid "Unexpected backup record."
         if hasSessions && sessions.IsEmpty then Wal.invalid "Missing session history."
-        { Info = { info with TableRows = counts tables rows; SessionCount = sessions.Count
+        let root = if validate then State.rebuild tables rows else { State.empty with Rows = rows }
+        let root = { root with DiskTables = disks }
+        { Info = { info with TableRows = counts tables root; SessionCount = sessions.Count
                              ReceiptCount = receipts.Count + History.count sessions }
-          ManifestHash = digest
-          Root = if validate then State.rebuild tables rows else { State.empty with Rows = rows }
+          ManifestHash = digest; Tables = tables
+          Root = root
           Receipts = receipts; Sessions = sessions; Formats = formats }
 
-    let read tables directory token = readCore true tables directory token
+    let read tables directory token = readCore true Map.empty tables directory token
+
+    // Keep the projection alive through verification and restore without
+    // requiring write access to the original backup directory.
+    let withVerified tables directory token action =
+        let disks = DiskTables.create (Path.GetTempPath()) (DiskCache 0L) tables
+        try action (readCore true disks tables directory token)
+        finally DiskTables.release disks
 
     // Migration validates each source row separately to report multiple errors.
-    let readForMigration tables directory token = readCore false tables directory token
+    let readForMigration tables directory token = readCore false Map.empty tables directory token
 
 [<RequireQualifiedAccess>]
 module Backup =
     /// Verify checksums, durable definitions, row keys and index projections.
     let verifyAsync (schema: Schema) directory =
         let _, tables = schema.Freeze(false)
-        Task.Run(fun () -> (Archive.read tables directory CancellationToken.None).Info)
+        Task.Run(fun () -> Archive.withVerified tables directory CancellationToken.None _.Info)

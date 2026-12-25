@@ -160,6 +160,7 @@ type internal ChangeHub() =
         | Error error -> Error error
         | Ok () when capacity < 1 -> Error (InvalidUsage "Subscription capacity must be positive.")
         | Ok () when isNull (box table) || not (obj.ReferenceEquals(owner, table.Owner)) -> Error InvalidTable
+        | Ok () when table.Storage = Disk -> Error (InvalidUsage "Disk does not support change feeds.")
         | Ok () ->
             lock gate (fun () ->
                 if closed then Error Closed

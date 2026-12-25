@@ -112,7 +112,7 @@ type MigrationPlan internal (source: Schema, target: Schema, revision: string, r
     let register owner name rule =
         lock gate (fun () ->
             if frozen then invalidOp "Migration plan is frozen."
-            if not (obj.ReferenceEquals(owner,sourceOwner)) || before[name].Storage <> Durable then
+            if not (obj.ReferenceEquals(owner,sourceOwner)) || before[name].Storage = Storage.Memory then
                 invalidArg "source" "Expected a durable table from the source schema."
             if rules.ContainsKey name then invalidArg "source" "Duplicate migration rule."
             rules <- rules.Add(name, rule))
@@ -137,9 +137,9 @@ type MigrationPlan internal (source: Schema, target: Schema, revision: string, r
     let mapping (issues: ResizeArray<MigrationIssue>) =
         let mutable all = rules
         for KeyValue(name, old) in before do
-            if old.Storage = Durable && not (rules.ContainsKey name) then
+            if old.Storage <> Storage.Memory && not (rules.ContainsKey name) then
                 match after.TryFind name with
-                | Some dest when dest.Storage = Durable && old.IsBag = dest.IsBag && old.Version = dest.Version &&
+                | Some dest when dest.Storage <> Storage.Memory && old.IsBag = dest.IsBag && old.Version = dest.Version &&
                                  old.KeyFormat = dest.KeyFormat && old.RowFormat = dest.RowFormat ->
                     all <- all.Add(name, Convert(name, fun key row -> key, row))
                 | _ -> issues.Add(MigrationIssue.MissingRule name)
@@ -252,7 +252,7 @@ type MigrationPlan internal (source: Schema, target: Schema, revision: string, r
                         output |> Option.map (fun (_,destination) ->
                             Archive.publish directory destination token (fun stage ->
                                 let snapshot : Archive.Snapshot =
-                                    { Rows = rows; Cluster = cluster; Receipts = receipts; Sessions = sessions
+                                    { Root = candidate; Cluster = cluster; Receipts = receipts; Sessions = sessions
                                       Position = saved.Info.Position; Utc = saved.Info.CapturedAtUtc
                                       Started = Diagnostics.Stopwatch.GetTimestamp() }
                                 let settings = { BackupOptions.Default with CancellationToken = token }
@@ -262,7 +262,7 @@ type MigrationPlan internal (source: Schema, target: Schema, revision: string, r
                                    check.Sessions <> sessions then Wal.invalid "Migration verification failed."
                                 info))
                     let counts =
-                        after |> Map.filter (fun _ t -> t.Storage = Durable)
+                        after |> Map.filter (fun _ t -> t.Storage <> Storage.Memory)
                               |> Map.map (fun name _ -> (State.rowsFor rows name).Count)
                     Ok { Source = saved.Info; TargetRows = counts; ResumedBatches = resumed; Output = published }),
             token)
@@ -270,7 +270,7 @@ type MigrationPlan internal (source: Schema, target: Schema, revision: string, r
     new (source, target, revision) = MigrationPlan(source, target, revision, None)
 
     member _.Transform(oldTable: Table<'K,'T>, newTable: Table<'L,'U>, transform: 'T -> 'U) =
-        if not (obj.ReferenceEquals(targetOwner,newTable.Owner)) || newTable.Storage <> Durable then
+        if not (obj.ReferenceEquals(targetOwner,newTable.Owner)) || newTable.Storage = Storage.Memory then
             invalidArg "newTable" "Expected a durable table from the target schema."
         let convert _ bytes =
             match oldTable.RowCodec.Decode(Array.copy bytes) with

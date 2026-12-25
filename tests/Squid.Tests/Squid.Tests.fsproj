@@ -13,7 +13,10 @@
     <Compile Include="GroupCommitTests.fs" />
     <Compile Include="OperationsTests.fs" />
     <Compile Include="IndexTests.fs" />
+    <Compile Include="OnlineIndexTests.fs" />
+    <Compile Include="DiskTests.fs" />
     <Compile Include="ClusterTests.fs" />
+    <Compile Include="PartitionTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="ClientRoutingTests.fs" />
     <Compile Include="BackupTests.fs" />

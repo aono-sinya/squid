@@ -111,7 +111,7 @@ let run storage directory groupSize updates subscribe = task {
     let! db =
         match storage with
         | Memory -> Task.FromResult(Db.openMemory schema)
-        | Durable ->
+        | Durable | Disk ->
             let options = { DatabaseOptions.Default with MaxGroupCommitSize = groupSize }
             Db.openAsyncWithOptions options schema directory
     let populate () = task {
@@ -199,10 +199,11 @@ let main args =
     | [| "--no-metrics" |] -> benchmark false false false
     | [| "--group-commit" |] -> benchmark true true false
     | [| "--diagnostics" |] -> benchmark true false true
+    | [| "--disk" |] -> DiskBench.run ()
     | _ when args[0] = "--capacity" || args[0] = "--capacity-case" -> Capacity.command args
     | [| "--soak"; seconds |] when (match Int32.TryParse seconds with true, n -> n > 0 | _ -> false) ->
         (Soak.run (TimeSpan.FromSeconds(float seconds))).GetAwaiter().GetResult()
         0
     | _ ->
-        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --diagnostics | --soak SECONDS | --capacity NEW.csv [OPERATIONS ROUNDS] | --capacity-case PROFILE MODE OPERATIONS]"
+        eprintfn "Usage: Squid.Benchmarks [--no-metrics | --group-commit | --diagnostics | --disk | --soak SECONDS | --capacity NEW.csv [OPERATIONS ROUNDS] | --capacity-case PROFILE MODE OPERATIONS]"
         2

@@ -37,7 +37,7 @@ module internal Wal =
     let readChange (reader: BinaryReader) (tables: Map<string, Definition>) =
         let name = utf8.GetString(readBlock reader (reader.ReadInt32()))
         match tables.TryFind name with
-        | Some definition when definition.Storage = Durable -> ()
+        | Some definition when definition.Storage <> Storage.Memory -> ()
         | _ -> invalid $"Unknown durable table: {name}"
         let key = readBlock reader (reader.ReadInt32())
         let length = reader.ReadInt32()

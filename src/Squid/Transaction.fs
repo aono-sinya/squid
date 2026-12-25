@@ -44,7 +44,14 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
         inOperation <- true
         try
             try operation ()
-            with ex ->
+            with
+            | :? IO.IOException as ex when table.Storage = Disk ->
+                this.Record(StorageError ex.Message)
+                reraise ()
+            | :? IO.InvalidDataException as ex when table.Storage = Disk ->
+                this.Record(StorageError ex.Message)
+                reraise ()
+            | ex ->
                 this.Record(CodecError ex.Message)
                 reraise ()
         finally
@@ -58,7 +65,7 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
     member private this.Get(table: Table<'K, 'R>, key: 'K) =
         this.Operate(table, fun () ->
             let bytes = table.KeyCodec.Encode key |> Array.copy
-            State.rowsFor root.Rows table.Name |> Map.tryFind bytes |> Option.map (this.Decode table))
+            State.tryGet root table.Name bytes |> Option.map (this.Decode table))
 
     member private this.BagRows(bag: BagTable<'K,'R>) =
         if isNull (box bag) then this.Fail InvalidTable
@@ -74,6 +81,9 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
     member private this.CheckLimit limit =
         if limit <= 0 then this.Fail(InvalidUsage "Limit must be positive.")
 
+    member private this.CheckScan(table: Table<'K,'R>) =
+        if table.Storage = Disk then this.Fail(InvalidUsage "Disk supports primary-key lookups only.")
+
     member private this.UserCode(callback) =
         try callback ()
         with ex ->
@@ -85,12 +95,14 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
 
     member private this.Scan(table: Table<'K, 'R>, limit) =
         this.Operate(table, fun () ->
+            this.CheckScan table
             this.CheckLimit limit
             let rows = State.rowsFor root.Rows table.Name
             this.Take(table, limit, rows.Values))
 
     member private this.Fold(table: Table<'K,'R>, seed, folder) =
         this.Operate(table, fun () ->
+            this.CheckScan table
             (State.rowsFor root.Rows table.Name).Values
             |> Seq.fold (fun acc bytes ->
                 let row = this.Decode table bytes
@@ -98,6 +110,7 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
 
     member private this.Choose(table: Table<'K,'R>, limit, chooser) =
         this.Operate(table, fun () ->
+            this.CheckScan table
             this.CheckLimit limit
             (State.rowsFor root.Rows table.Name).Values
             |> Seq.choose (fun bytes ->
@@ -107,17 +120,25 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
 
     member private this.Range(table: Table<'K,'R>, bounds, limit) =
         this.Operate(table, fun () ->
+            this.CheckScan table
             this.CheckLimit limit
             this.Take(table, limit, State.range root table bounds))
 
-    member private this.FindRange(index: SecondaryIndex<'K,'R,'V>, bounds, limit) =
+    member internal this.CheckIndex(index: SecondaryIndex<'K,'R,'V>) =
+        this.CheckAccess()
         if isNull (box index) then this.Fail InvalidTable
+        if not (obj.ReferenceEquals(owner, index.Table.Owner)) then this.Fail InvalidTable
+        if index.IsOnline && not (root.Indexes.ContainsKey(index.Table.Name, index.Name)) then
+            this.Fail(IndexNotReady(index.Table.Name, index.Name))
+
+    member private this.FindRange(index: SecondaryIndex<'K,'R,'V>, bounds, limit) =
+        this.CheckIndex index
         this.Operate(index.Table, fun () ->
             this.CheckLimit limit
             this.Take(index.Table, limit, State.indexRange root index bounds))
 
     member private this.Find(index: SecondaryIndex<'K, 'R, 'V>, value: 'V) =
-        if isNull (box index) then this.Fail InvalidTable
+        this.CheckIndex index
         let table = index.Table
         this.Operate(table, fun () ->
             let encoded = index.Codec.Encode value |> Array.copy
@@ -151,7 +172,7 @@ type internal Session(owner: obj, tables: Map<string, Definition>, snapshot: Sta
         this.Operate(table, fun () ->
             let encoded = table.KeyCodec.Encode key |> Array.copy
             let current =
-                State.rowsFor root.Rows table.Name |> Map.tryFind encoded |> Option.map (this.Decode table)
+                State.tryGet root table.Name encoded |> Option.map (this.Decode table)
             if not (this.UserCode(fun () -> predicate current)) then false
             else
                 match this.UserCode(fun () -> update current) with

@@ -6,7 +6,13 @@ open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 
-type Storage = Memory | Durable
+/// Disk is a standalone persistent set with a disk-resident primary index.
+type Storage = Memory | Durable | Disk
+
+type internal OnlineProjection =
+    { Revision: int
+      Format: string
+      Project: byte[] -> byte[] }
 
 type internal Definition =
     { Storage: Storage
@@ -15,9 +21,15 @@ type internal Definition =
       KeyFormat: string
       RowFormat: string
       IndexContracts: Map<string, int * string>
+      Online: Map<string, OnlineProjection>
       UniqueIndexes: Set<string>
       Validate: byte[] -> byte[] -> unit
       Indexes: Map<string, byte[] -> byte[]> }
+
+    member this.Activate(name, projection: OnlineProjection) =
+        { this with
+            IndexContracts = this.IndexContracts.Add(name, (projection.Revision, projection.Format))
+            Indexes = this.Indexes.Add(name, projection.Project) }
 
 /// Key encoders must be deterministic and injective. Codecs can run on concurrent readers.
 type Codec<'T> =
@@ -156,11 +168,14 @@ type BagTable<'Key,'Row> internal (rows: Table<'Key * 'Row,'Row>, keyCodec: Code
 /// Values are compared by their encoded bytes.
 [<Sealed>]
 type SecondaryIndex<'Key, 'Row, 'Value> internal
-    (table: Table<'Key, 'Row>, name: string, codec: Codec<'Value>, unique: bool) =
+    (table: Table<'Key, 'Row>, name: string, codec: Codec<'Value>, unique: bool, version: int, online: OnlineProjection option) =
     member _.Table = table
     member _.Name = name
     member internal _.Codec = codec
     member _.IsUnique = unique
+    member _.Version = version
+    member _.IsOnline = online.IsSome
+    member internal _.Online = online
 
 type ISchema =
     abstract DefineBag<'Key, 'Row> :
@@ -181,6 +196,9 @@ type ISchema =
     abstract DefineUniqueIndex<'Key, 'Row, 'Value> :
         table: Table<'Key, 'Row> * name: string * select: ('Row -> 'Value) * codec: Codec<'Value> * version: int
             -> SecondaryIndex<'Key, 'Row, 'Value>
+    abstract DefineOnlineIndex<'Key, 'Row, 'Value> :
+        table: Table<'Key, 'Row> * name: string * select: ('Row -> 'Value) * codec: Codec<'Value> * version: int
+            -> SecondaryIndex<'Key, 'Row, 'Value>
 
 /// Define all tables before opening the first database with this schema.
 [<Sealed>]
@@ -192,6 +210,7 @@ type Schema() =
     member private _.DefineTable(name, storage, version, keyOf, keyCodec, rowCodec, isBag) =
         lock owner (fun () ->
             if frozen then invalidOp "The schema is frozen."
+            if storage = Disk && isBag then invalidArg "storage" "Disk supports only primary-key sets."
             ArgumentException.ThrowIfNullOrWhiteSpace(name)
             ArgumentException.ThrowIfNullOrWhiteSpace(keyCodec.FormatId)
             ArgumentException.ThrowIfNullOrWhiteSpace(rowCodec.FormatId)
@@ -207,7 +226,7 @@ type Schema() =
             let definition =
                 { Storage = storage; IsBag = isBag; Version = version
                   KeyFormat = keyCodec.FormatId; RowFormat = rowCodec.FormatId
-                  Validate = validate; IndexContracts = Map.empty
+                  Validate = validate; IndexContracts = Map.empty; Online = Map.empty
                   UniqueIndexes = Set.empty; Indexes = Map.empty }
             tables <- tables.Add(name, definition)
             Table(owner, name, definition, keyOf, keyCodec, rowCodec))
@@ -221,15 +240,17 @@ type Schema() =
         let rows = this.DefineTable(name, storage, version, identity, Codec.pair keyCodec rowCodec, rowCodec, true)
         BagTable(rows, keyCodec)
 
-    member private _.RegisterIndex(table: Table<'K, 'R>, name, select: 'R -> 'V, codec: Codec<'V>, version, unique) =
+    member private _.RegisterIndex(table: Table<'K, 'R>, name, select: 'R -> 'V, codec: Codec<'V>, version, unique, online) =
         lock owner (fun () ->
-            if frozen then invalidOp "The schema is frozen."
+            if frozen && not online then invalidOp "The schema is frozen."
             if isNull (box table) || not (obj.ReferenceEquals(owner, table.Owner)) then
                 invalidArg "table" "The table belongs to a different schema."
             ArgumentException.ThrowIfNullOrWhiteSpace(name)
             ArgumentException.ThrowIfNullOrWhiteSpace(codec.FormatId)
             let definition = tables[table.Name]
-            if definition.Indexes.ContainsKey name then invalidArg "name" $"Duplicate index: {name}"
+            if definition.Storage = Disk then invalidArg "table" "Disk does not support secondary indexes."
+            if definition.Indexes.ContainsKey name || definition.Online.ContainsKey name then
+                invalidArg "name" $"Duplicate index: {name}"
             // Use the stored representation for both incremental changes and recovery.
             let project bytes =
                 try
@@ -238,29 +259,39 @@ type Schema() =
                     | Error message -> invalidOp message
                 with ex ->
                     raise (InvalidOperationException($"Index {table.Name}.{name}: {ex.Message}", ex))
-            let indexes = definition.Indexes.Add(name, project)
-            let contracts = definition.IndexContracts.Add(name, (version, codec.FormatId))
-            let constraints = if unique then definition.UniqueIndexes.Add name else definition.UniqueIndexes
-            tables <- tables.Add(table.Name, { definition with Indexes = indexes; IndexContracts = contracts; UniqueIndexes = constraints })
-            SecondaryIndex(table, name, codec, unique))
+            let projection = { Revision = version; Format = codec.FormatId; Project = project }
+            let updated =
+                if online then { definition with Online = definition.Online.Add(name, projection) }
+                else
+                    let active = definition.Activate(name, projection)
+                    if unique then { active with UniqueIndexes = active.UniqueIndexes.Add name }
+                    else active
+            tables <- tables.Add(table.Name, updated)
+            SecondaryIndex(table, name, codec, unique, version, if online then Some projection else None))
 
     /// Legacy projection, rebuilt on open without a persisted version.
     member this.DefineIndex(table, name, select, codec) =
-        this.RegisterIndex(table, name, select, codec, 0, false)
+        this.RegisterIndex(table, name, select, codec, 0, false, false)
 
     /// A versioned projection participates in schema, backup and cluster identity checks.
     member this.DefineIndex(table, name, select, codec, version: int) =
         if version < 1 then invalidArg "version" "Expected a positive index version."
-        this.RegisterIndex(table, name, select, codec, version, false)
+        this.RegisterIndex(table, name, select, codec, version, false, false)
+
+    /// Declare a standalone non-unique index, even after opening the database.
+    /// Activation is per database. Register it before reopening a database that published it.
+    member this.DefineOnlineIndex(table, name, select, codec, version: int) =
+        if version < 1 then invalidArg "version" "Expected a positive index version."
+        this.RegisterIndex(table, name, select, codec, version, false, true)
 
     member this.DefineUniqueIndex(table, name, select, codec, version: int) =
         if version < 1 then invalidArg "version" "Expected a positive index version."
-        this.RegisterIndex(table, name, select, codec, version, true)
+        this.RegisterIndex(table, name, select, codec, version, true, false)
 
     member internal _.Freeze(memoryOnly) =
         lock owner (fun () ->
-            if memoryOnly && Map.exists (fun _ t -> t.Storage = Durable) tables then
-                invalidArg "schema" "Durable tables require Db.openAsync and a directory."
+            if memoryOnly && Map.exists (fun _ t -> t.Storage <> Memory) tables then
+                invalidArg "schema" "Durable and Disk tables require Db.openAsync and a directory."
             frozen <- true
             owner, tables)
 
@@ -275,6 +306,8 @@ type Schema() =
             this.DefineIndex(table, name, select, codec, version)
         member this.DefineUniqueIndex(table, name, select, codec, version) =
             this.DefineUniqueIndex(table, name, select, codec, version)
+        member this.DefineOnlineIndex(table, name, select, codec, version) =
+            this.DefineOnlineIndex(table, name, select, codec, version)
 
 [<RequireQualifiedAccess>]
 type Bound<'T> = Unbounded | Inclusive of 'T | Exclusive of 'T
@@ -331,6 +364,7 @@ type DbError =
     | Closed
     | Busy
     | InvalidTable
+    | IndexNotReady of table: string * index: string
     | MixedStorage
     | UniqueViolation of table: string * index: string
     | CursorExpired
@@ -377,6 +411,8 @@ type CursorOptions =
 type DatabaseOptions =
     { QueueCapacity: int
       Cursors: CursorOptions
+      /// Shared budget for cached Disk rows. Zero disables caching.
+      DiskCacheBytes: int64
       /// Maximum consecutive durable transactions per WAL sync. One disables grouping.
       MaxGroupCommitSize: int
       CheckpointWalBytes: int64 option
@@ -384,6 +420,7 @@ type DatabaseOptions =
     static member Default =
         { QueueCapacity = 1024
           Cursors = CursorOptions.Default
+          DiskCacheBytes = 8L * 1024L * 1024L
           MaxGroupCommitSize = 1
           CheckpointWalBytes = Some (64L * 1024L * 1024L)
           CheckpointInterval = Some (TimeSpan.FromMinutes 5.) }
@@ -419,6 +456,13 @@ type DurabilityStatus =
       LastCheckpointDuration: TimeSpan option
       AutomaticCheckpoints: int64 }
 
+type DiskCacheStatus =
+    { CapacityBytes: int64
+      UsedBytes: int64
+      Entries: int
+      Hits: int64
+      Misses: int64 }
+
 type DatabaseStatus =
     { State: DatabaseState
       TableRows: Map<string, int>
@@ -426,6 +470,7 @@ type DatabaseStatus =
       QueueCapacity: int
       ActiveReaders: int
       ActiveCursors: int
+      DiskCache: DiskCacheStatus option
       Durability: DurabilityStatus option }
 
 /// A part ends at a record boundary. A single large record may exceed PartBytes.
@@ -465,6 +510,9 @@ type IDatabase =
     abstract BackupAsync : directory: string * ?options: BackupOptions -> Task<Result<BackupReport, DbError>>
     /// Snapshot durable tables and rotate the WAL in the writer queue.
     abstract CheckpointAsync : unit -> Task<Result<unit, DbError>>
+    /// Scan a snapshot, catch up with committed writes and publish a complete index.
+    abstract BuildIndexAsync<'K,'R,'V> :
+        index: SecondaryIndex<'K,'R,'V> * ?cancellationToken: Threading.CancellationToken -> Task<Result<unit,DbError>>
     /// All lookups in this synchronous callback see the same committed snapshot.
     abstract Read<'T> : (IReadView -> 'T) -> Result<'T, DbError>
     abstract OpenCursor<'K,'R> : Table<'K,'R> * KeyRange<'K> -> Result<IReadCursor<'R>, DbError>

@@ -528,7 +528,7 @@ type ClusterNode<'Command, 'Reply> internal
         let! captured = run (fun _ token ->
             let current = machine.Current
             let snapshot : Archive.Snapshot =
-                { Rows = current.Root.Rows; Receipts = current.Receipts; Sessions = current.Sessions
+                { Root = current.Root; Receipts = current.Receipts; Sessions = current.Sessions
                   Cluster = Some(clusterId, commands.Command.FormatId, commands.Reply.FormatId)
                   Position = wal.LastAppliedIndex; Utc = DateTimeOffset.UtcNow
                   Started = Stopwatch.GetTimestamp() }
@@ -632,6 +632,8 @@ module Cluster =
         ArgumentException.ThrowIfNullOrWhiteSpace(commands.Command.FormatId)
         ArgumentException.ThrowIfNullOrWhiteSpace(commands.Reply.FormatId)
         let owner, tables = schema.Freeze(false)
+        if tables |> Map.exists (fun _ table -> not table.Online.IsEmpty) then
+            invalidArg "schema" "Online indexes are supported only by standalone databases."
         if Map.exists (fun _ table -> table.Storage <> Durable) tables then
             invalidArg "schema" "A replicated schema may contain only Durable tables."
         owner, tables
